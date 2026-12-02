@@ -1,0 +1,559 @@
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
+import { useTranslation } from 'react-i18next'
+import { ATTACHMENT_LIMIT } from '@shared/attachments'
+import type { BrowserElementAnnotation } from '@shared/browser'
+import type { PluginMentionRef } from '@shared/plugin-refs'
+import { mentionedSkills } from '@shared/slash'
+import { putBackDraft } from '@renderer/app/actions'
+import { onAppEvent, type AppEvent } from '@renderer/app/events'
+import { usePane } from '@renderer/features/split/pane-context'
+import { errorMessage } from '@renderer/lib/host'
+import { useBrowserStore } from '@renderer/stores/browser'
+import {
+  selectDraft,
+  setDraftAttachments,
+  useAttachmentsStore,
+  type DraftAttachment,
+} from '@renderer/stores/attachments'
+import {
+  draftArtifactAttachments,
+  hydrateDraftArtifactAttachments,
+  restoreDraftArtifactAttachments,
+  setDraftArtifactAttachments,
+  useDraftArtifactAttachments,
+  type AttachedArtifact,
+} from './artifact-attachments'
+import {
+  draftBrowserAnnotations,
+  hydrateDraftBrowserAnnotations,
+  restoreDraftBrowserAnnotations,
+  setDraftBrowserAnnotations,
+  useDraftBrowserAnnotations,
+} from './browser-annotations'
+import {
+  draftDelegateTarget,
+  hydrateDraftDelegateTarget,
+  restoreDraftDelegateTarget,
+  setDraftDelegateTarget,
+  useDraftDelegateTarget,
+  type DelegateTarget,
+} from './delegation'
+import {
+  attachBrowserPage,
+  attachFiles,
+  attachImages,
+  attachPastedFiles,
+  attachPastedText,
+  pastedImages,
+  pastedText,
+  pasteAsText,
+  pickAttachments,
+} from './attachments'
+import { clearDraft, flushDraft, readDraft, writeDraft } from './drafts'
+import type { ComposerEditorHandle } from './editor'
+import {
+  draftMentions,
+  hydrateDraftMentions,
+  restoreDraftMentions,
+  setDraftMentions,
+} from './plugin-mentions'
+import { useInputHistory } from './use-input-history'
+
+// The state of the box both composers share, the session's and New session's; see PromptBox.
+
+/** What a send takes out of the box, and puts back when it fails. */
+export interface Taken {
+  prompt: string
+  held: DraftAttachment[]
+  mentions: readonly PluginMentionRef[]
+  artifacts: readonly AttachedArtifact[]
+  browserAnnotations: readonly BrowserElementAnnotation[]
+  delegateTarget: DelegateTarget | null
+}
+
+export type PromptBoxState = ReturnType<typeof usePromptBox>
+
+/**
+ * The box's text and caret, kept outside React state: a key or a caret move renders again only
+ * what reads a value it changed, through `useBoxText`.
+ */
+export class BoxText {
+  private readonly listeners = new Set<() => void>()
+  constructor(
+    public text: string,
+    /** The caret, or null while a range is selected, for telling which `@` word it is in. */
+    public caret: number | null = null,
+  ) {}
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  set(text: string, caret: number | null): void {
+    if (text === this.text && caret === this.caret) return
+    this.text = text
+    this.caret = caret
+    for (const listener of this.listeners) listener()
+  }
+}
+
+/**
+ * A value read from the box's text and caret, which renders again only when it changes, so it
+ * must be a primitive or otherwise compare equal while it means the same.
+ */
+export function useBoxText<T>(
+  box: { source: BoxText },
+  select: (text: string, caret: number | null) => T,
+): T {
+  const { source } = box
+  const read = () => select(source.text, source.caret)
+  return useSyncExternalStore(source.subscribe, read, read)
+}
+
+/**
+ * Whether a `focus-composer` event targets this composer: explicit `paneId` matches that pane
+ * even before its focused state flushes; explicit `sessionId` matches that session; otherwise only
+ * the focused pane's composer responds.
+ */
+export function matchesFocusComposer(
+  event: { sessionId?: string | null; paneId?: string | null },
+  target: { sessionId: string | null; paneId: string | null; focused: boolean },
+): boolean {
+  if (event.paneId != null) {
+    return (
+      event.paneId === target.paneId &&
+      (event.sessionId == null || event.sessionId === target.sessionId)
+    )
+  }
+  if (event.sessionId != null) return event.sessionId === target.sessionId
+  return target.focused
+}
+
+/**
+ * Appends `added` after `current` separated by a blank line, ignoring whitespace-only drafts so
+ * inserted blocks start cleanly at the top.
+ */
+export function appendComposerText(current: string, added: string): string {
+  const existing = current.replace(/\s+$/, '')
+  return existing ? `${existing}\n\n${added}` : added
+}
+
+/**
+ * The box's state, kept in the draft `draft`. `sessionId` is the session whose `insert-into-composer`
+ * events it takes besides those for no session; null for New session. While `disabled`, nothing
+ * is attached.
+ */
+export function usePromptBox({
+  draft,
+  sessionId,
+  projectPath,
+  artifactProjectPath,
+  noProject = false,
+  hostId,
+  disabled,
+  onActivity,
+}: {
+  draft: string
+  sessionId: string | null
+  projectPath: string | null
+  /** Canonical project path for scoping project artifacts (differs from projectPath in worktrees). */
+  artifactProjectPath?: string | null
+  /** True when the session or New session targets No project (scratch). */
+  noProject?: boolean
+  /** The host the message goes to, null for this computer; a host without a project has one too. */
+  hostId: string | null
+  disabled: boolean
+  /** Typing, attaching or focusing the box, as New session's prepared session watches for. */
+  onActivity?: () => void
+}) {
+  const { t } = useTranslation('composer')
+  const [source] = useState(() => {
+    hydrateDraftMentions(draft)
+    hydrateDraftArtifactAttachments(draft)
+    hydrateDraftBrowserAnnotations(draft)
+    hydrateDraftDelegateTarget(draft)
+    return new BoxText(readDraft(draft))
+  })
+  const [error, setError] = useState<string | null>(null)
+  // Each Mod+Shift+A for this composer asks the plus menu to open once more.
+  const [addRequest, setAddRequest] = useState(0)
+  const [artifactPickerOpen, setArtifactPickerOpen] = useState(false)
+  const [delegatePickerOpen, setDelegatePickerOpen] = useState(false)
+  const editor = useRef<ComposerEditorHandle>(null)
+  const {
+    position: historyPosition,
+    move: moveHistory,
+    close: closeHistory,
+    leave: leaveHistory,
+  } = useInputHistory({
+    sessionId,
+    disabled,
+    editor,
+    // Not written to the draft: the draft stays what it was until the text is edited.
+    onRecall: (next) => {
+      source.set(next, null)
+      editor.current?.setText(next)
+      setError(null)
+    },
+    onError: () => setError(t('prompt.historyFailed')),
+  })
+  // Only the focused pane's composer takes the events sent to no session in particular.
+  const pane = usePane()
+  const paneId = pane?.paneId ?? null
+  const paneFocused = pane?.focused ?? true
+  const focused = useRef(paneFocused)
+  useEffect(() => {
+    focused.current = paneFocused
+  }, [paneFocused])
+  const attachments = useAttachmentsStore(selectDraft(draft))
+  const artifacts = useDraftArtifactAttachments(draft)
+  const browserAnnotations = useDraftBrowserAnnotations(draft)
+  const delegateTarget = useDraftDelegateTarget(draft)
+
+  useEffect(() => () => flushDraft(draft), [draft])
+
+  const limitError = (left: number) => setError(left > 0 ? t('attachments.limit') : null)
+  // Another host's session takes files and images from this computer as uploads, and no folder.
+  const remote = hostId !== null
+
+  // A pick that is still open, or waiting for its grants, makes a second one a no-op.
+  const picking = useRef(false)
+  const full = attachments.length >= ATTACHMENT_LIMIT
+  const pick = (kind: 'files' | 'folder') => {
+    if (disabled || picking.current) return
+    if (remote && kind === 'folder') {
+      setError(t('attachments.folderOtherHost'))
+      return
+    }
+    if (full) {
+      setError(t('attachments.limit'))
+      return
+    }
+    picking.current = true
+    onActivity?.()
+    pickAttachments(draft, kind, projectPath, hostId)
+      .then(limitError, (e: unknown) => setError(errorMessage(e)))
+      .finally(() => {
+        picking.current = false
+      })
+  }
+  // No tile shows until the capture returns, so a second click meanwhile is a no-op.
+  const capturing = useRef(false)
+  const screenshot = () => {
+    if (disabled || !sessionId || capturing.current) return
+    if (full) {
+      setError(t('attachments.limit'))
+      return
+    }
+    capturing.current = true
+    onActivity?.()
+    const url = useBrowserStore.getState().bySession[sessionId]?.url ?? null
+    attachBrowserPage(draft, sessionId, url, hostId)
+      .then(limitError, (e: unknown) => setError(errorMessage(e)))
+      .finally(() => {
+        capturing.current = false
+      })
+  }
+  const onEvent = useEffectEvent((event: AppEvent) => {
+    if (event.kind === 'add-attachments' && focused.current) pick('files')
+    if (event.kind === 'open-add-menu' && focused.current) setAddRequest((n) => n + 1)
+    if (event.kind === 'drop-attachments' && event.draft === draft && !disabled) {
+      onActivity?.()
+      attachFiles(draft, event.files, hostId).then(limitError, (e: unknown) =>
+        setError(errorMessage(e)),
+      )
+    }
+  })
+
+  /** Adds `added` after what the box holds, on lines of its own. */
+  const addText = useCallback(
+    (added: string) => {
+      const current = editor.current?.text() ?? source.text
+      const next = appendComposerText(current, added)
+      source.set(next, null)
+      writeDraft(draft, next)
+      editor.current?.setText(next)
+      requestAnimationFrame(() => editor.current?.focus())
+    },
+    [draft, source],
+  )
+
+  /** Inserts `added` inline right after the current caret/selection with surrounding spacing. */
+  const insertAtCaret = useCallback(
+    (added: string) => {
+      const current = editor.current?.text() ?? source.text
+      const sel = editor.current?.selection() ?? { from: current.length, to: current.length }
+      const before = current.slice(0, sel.from)
+      const after = current.slice(sel.to)
+      const needLeadingSpace = before.length > 0 && !/\s$/.test(before)
+      const needTrailingSpace = after.length === 0 || !/^\s/.test(after)
+      const snippet = `${needLeadingSpace ? ' ' : ''}${added}${needTrailingSpace ? ' ' : ''}`
+      if (editor.current) {
+        editor.current.insert(snippet)
+        const next = editor.current.text()
+        const caret = editor.current.selection().to
+        source.set(next, caret)
+        writeDraft(draft, next)
+      } else {
+        const next = `${before}${snippet}${after}`
+        const caret = before.length + snippet.length
+        source.set(next, caret)
+        writeDraft(draft, next)
+      }
+      requestAnimationFrame(() => editor.current?.focus())
+    },
+    [draft, source],
+  )
+
+  /** Puts a mention after what the box holds, in the same line, with a space after it. */
+  const addMention = useCallback(
+    (mention: string) => {
+      const current = (editor.current?.text() ?? '').replace(/\s+$/, '')
+      const next = current ? `${current} ${mention} ` : `${mention} `
+      source.set(next, null)
+      writeDraft(draft, next)
+      editor.current?.setText(next)
+      requestAnimationFrame(() => editor.current?.focus())
+    },
+    [draft, source],
+  )
+
+  /**
+   * Puts an exclusive command at the start of the text unless it already starts with it, or
+   * appends a stackable skill unless the message already references it.
+   */
+  const addCommand = useCallback(
+    (name: string, skill = false) => {
+      const current = editor.current?.text() ?? ''
+      const command = `/${name}`
+      let next: string
+      if (skill) {
+        if (mentionedSkills(current, [name]).length > 0) {
+          next = current
+        } else if (current === '') {
+          next = `${command} `
+        } else {
+          const sep = /\s$/.test(current) ? '' : ' '
+          next = `${current}${sep}${command} `
+        }
+      } else {
+        const has = current.startsWith(command) && /^(\s|$)/.test(current.slice(command.length))
+        next = has ? current : `${command} ${current.trimStart()}`
+      }
+      source.set(next, null)
+      writeDraft(draft, next)
+      editor.current?.setText(next)
+      requestAnimationFrame(() => editor.current?.focus())
+    },
+    [draft, source],
+  )
+
+  useEffect(
+    () =>
+      onAppEvent((event) => {
+        onEvent(event)
+        if (
+          event.kind === 'focus-composer' &&
+          matchesFocusComposer(event, { sessionId, paneId, focused: focused.current })
+        ) {
+          editor.current?.focus()
+        }
+        if (event.kind === 'draft-written' && event.draft === draft) {
+          closeHistory()
+          const next = readDraft(draft)
+          source.set(next, null)
+          editor.current?.setText(next)
+          if (event.focus) editor.current?.focus()
+        }
+        if (
+          event.kind === 'insert-into-composer' &&
+          (event.sessionId ? event.sessionId === sessionId : focused.current) &&
+          (event.paneId == null || event.paneId === paneId)
+        ) {
+          closeHistory()
+          addText(event.text)
+        }
+        if (
+          event.kind === 'insert-at-caret' &&
+          (event.sessionId ? event.sessionId === sessionId : focused.current)
+        ) {
+          closeHistory()
+          insertAtCaret(event.text)
+        }
+        if (event.kind === 'command-into-composer' && event.sessionId === sessionId) {
+          closeHistory()
+          addCommand(event.name, event.skill)
+        }
+        if (event.kind === 'mention-into-composer' && event.draft === draft) {
+          closeHistory()
+          addMention(event.mention)
+        }
+      }),
+    [
+      draft,
+      sessionId,
+      paneId,
+      source,
+      closeHistory,
+      addText,
+      insertAtCaret,
+      addCommand,
+      addMention,
+    ],
+  )
+
+  /** Typing changed the text: its state, its draft, and a slash list Esc closed. */
+  const changed = (next: string) => {
+    closeHistory()
+    source.set(next, source.caret)
+    writeDraft(draft, next)
+    onActivity?.()
+  }
+  /** Puts `next` in the box with the caret at `at`, the end by default. */
+  const update = (next: string, at = next.length) => {
+    closeHistory()
+    writeDraft(draft, next)
+    editor.current?.setText(next, at)
+    source.set(next, at)
+    onActivity?.()
+  }
+
+  /** Empties the box for a send. */
+  const take = (): Taken => {
+    closeHistory()
+    // The editor's own text: keys typed just before the send may not have reached a render.
+    const prompt = editor.current?.text() ?? source.text
+    const held = attachments
+    const mentions = draftMentions(draft)
+    const attachedArtifacts = draftArtifactAttachments(draft)
+    const annotations = draftBrowserAnnotations(draft)
+    const delegate = draftDelegateTarget(draft)
+    editor.current?.setText('')
+    // A draft put back after a failed send opens no mention until the caret moves.
+    source.set('', null)
+    clearDraft(draft)
+    setDraftAttachments(draft, [])
+    setDraftMentions(draft, [])
+    setDraftArtifactAttachments(draft, [])
+    setDraftBrowserAnnotations(draft, [])
+    setDraftDelegateTarget(draft, null)
+    setError(null)
+    return {
+      prompt,
+      held,
+      mentions,
+      artifacts: attachedArtifacts,
+      browserAnnotations: annotations,
+      delegateTarget: delegate,
+    }
+  }
+  /** A failed send's handler: its error, and its message back in the draft above what is there. */
+  const restore =
+    ({
+      prompt,
+      held,
+      mentions,
+      artifacts: attachedArtifacts,
+      browserAnnotations: annotations,
+      delegateTarget: delegate,
+    }: Taken) =>
+    (e: unknown) => {
+      setError(errorMessage(e))
+      putBackDraft(draft, prompt, held)
+      restoreDraftMentions(draft, mentions)
+      restoreDraftArtifactAttachments(draft, attachedArtifacts)
+      restoreDraftBrowserAnnotations(draft, annotations)
+      restoreDraftDelegateTarget(draft, delegate)
+    }
+
+  const onPaste = (event: ClipboardEvent): boolean => {
+    const data = event.clipboardData
+    if (!data) return false
+    const files = attachPastedFiles(draft, data, hostId)
+    if (files) {
+      event.preventDefault()
+      onActivity?.()
+      files.then(limitError, (e: unknown) => setError(errorMessage(e)))
+      return true
+    }
+    const images = pastedImages(data)
+    const long = images.length === 0 ? pastedText(data) : null
+    if (images.length === 0 && long === null) return false
+    event.preventDefault()
+    onActivity?.()
+    limitError(
+      long === null ? attachImages(draft, images, hostId) : attachPastedText(draft, long, hostId),
+    )
+    return true
+  }
+
+  /** Puts a pasted text back in the box at the caret, in place of its tile. */
+  const pasteBack = (key: string, pasted: string) => {
+    pasteAsText(draft, key, pasted, (text) => editor.current?.insert(text))
+    requestAnimationFrame(() => editor.current?.focus())
+  }
+
+  const openArtifactPicker = () => {
+    if (disabled) return
+    onActivity?.()
+    setArtifactPickerOpen(true)
+  }
+
+  const openDelegatePicker = () => {
+    if (disabled || !sessionId) return
+    onActivity?.()
+    setDelegatePickerOpen(true)
+  }
+
+  return {
+    draft,
+    sessionId,
+    projectPath,
+    artifactProjectPath: artifactProjectPath !== undefined ? artifactProjectPath : projectPath,
+    noProject,
+    disabled,
+    source,
+    attachments,
+    artifacts,
+    browserAnnotations,
+    delegateTarget,
+    artifactPickerOpen,
+    setArtifactPickerOpen,
+    openArtifactPicker,
+    delegatePickerOpen,
+    setDelegatePickerOpen,
+    openDelegatePicker,
+    error,
+    setError,
+    update,
+    take,
+    restore,
+    editor,
+    focus: () => editor.current?.focus(),
+    changed,
+    historyPosition,
+    moveHistory,
+    leaveHistory,
+    // For the view.
+    addRequest,
+    setCaret: (caret: number | null) => source.set(source.text, caret),
+    full,
+    remote,
+    pick,
+    screenshot,
+    onPaste,
+    pasteAsText: pasteBack,
+    onActivity,
+    limitError,
+  }
+}

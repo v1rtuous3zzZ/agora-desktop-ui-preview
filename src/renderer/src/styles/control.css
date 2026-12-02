@@ -1,0 +1,887 @@
+/* A surface an agent and the user share, the same on every surface: the label on the composer's top
+   edge, the pill and the bubble on the surface, the agent's pointer and the light along its edge. */
+
+/* ---------- Unified composer live dock (U4 x U1) ---------- */
+.ks-dock {
+  position: relative;
+  z-index: 5;
+  width: 100%;
+}
+.ks-dock[data-open] {
+  z-index: 30;
+}
+.ks-dock__card {
+  overflow: hidden;
+  border-radius: 13px;
+  background: var(--card);
+  box-shadow:
+    0 0 0 var(--hairline) var(--border-default),
+    var(--elevation-card);
+}
+.ks-dock__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 6px 0 11px;
+  border: 0;
+  background: transparent;
+  font-size: var(--text-hint);
+  line-height: var(--text-hint--line-height);
+  color: var(--text-secondary);
+  text-align: left;
+}
+.ks-dock__row--clickable {
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+.ks-dock__row--clickable:hover {
+  background: var(--bg-hover);
+}
+.ks-dock__row--clickable:focus-visible {
+  outline: 1.5px solid var(--focus-ring-color);
+  outline-offset: -1.5px;
+}
+.ks-dock__row[data-tone='amber'] {
+  background: var(--tone-amber-fill);
+}
+.ks-dock__row[data-tone='amber'] .ks-dock__mark {
+  color: var(--tone-amber);
+}
+/* Computer Use owns the whole machine: solid fox orange while the agent drives it. */
+.ks-dock__row[data-tone='computer'] {
+  background: var(--computer-label);
+  color: color-mix(in srgb, var(--on-fill) 88%, transparent);
+}
+.ks-dock__row[data-tone='computer'] .ks-dock__mark {
+  color: var(--on-fill);
+}
+.ks-dock__row[data-tone='computer'] .ks-dock__text b {
+  font-weight: var(--weight-semibold);
+  color: var(--on-fill);
+}
+.ks-dock__mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  inline-size: var(--icon-size);
+  color: var(--text-secondary);
+}
+.ks-dock__row[data-priority='3'] .ks-dock__mark {
+  color: var(--text-primary);
+}
+.ks-dock__dots {
+  width: 12px;
+  height: 12px;
+}
+.ks-dock__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ks-dock__text b,
+.ks-dock__bg-head {
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+}
+.ks-dock__text i {
+  margin: 0 5px;
+  font-style: normal;
+  color: var(--text-tertiary);
+}
+.ks-dock__sub {
+  color: var(--text-tertiary);
+}
+.ks-dock__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+.ks-dock__btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  font-size: var(--text-hint);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+.ks-dock__btn:focus-visible {
+  outline: 1.5px solid var(--focus-ring-color);
+  outline-offset: 1px;
+}
+.ks-dock__btn--amber {
+  background: var(--tone-amber-halo);
+  color: var(--tone-amber);
+  box-shadow: inset 0 0 0 var(--hairline) var(--tone-amber-edge);
+}
+.ks-dock__btn--amber:hover {
+  background: color-mix(in srgb, var(--tone-amber-dot) 26%, transparent);
+}
+.ks-dock__btn--on-fox {
+  background: color-mix(in srgb, var(--on-fill) 20%, transparent);
+  color: var(--on-fill);
+}
+.ks-dock__btn--on-fox:hover {
+  background: color-mix(in srgb, var(--on-fill) 30%, transparent);
+}
+.ks-dock__btn--on-fox-quiet {
+  background: transparent;
+  color: color-mix(in srgb, var(--on-fill) 92%, transparent);
+}
+.ks-dock__btn--on-fox-quiet:hover {
+  background: color-mix(in srgb, var(--on-fill) 14%, transparent);
+  color: var(--on-fill);
+}
+.ks-dock__btn--handback {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-default);
+}
+.ks-dock__btn--handback:hover {
+  background: var(--bg-selected);
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-strong);
+}
+.ks-dock__btn--takeover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.ks-dock__btn--takeover:hover {
+  background: var(--bg-selected);
+}
+.ks-dock__board-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 7px 0 8px;
+  border-radius: 7px;
+  font-size: var(--text-hint);
+  font-weight: var(--weight-medium);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+.ks-dock__row--clickable:hover .ks-dock__board-pill {
+  background: var(--bg-selected);
+  color: var(--text-primary);
+}
+.ks-dock__group-meta {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding-right: 4px;
+  color: var(--text-tertiary);
+}
+.ks-dock__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: var(--bg-hover);
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.ks-dock__chev {
+  transition: transform var(--duration-base) var(--ease-out-quint);
+}
+.ks-dock__chev--open {
+  transform: rotate(180deg);
+}
+
+/* Tier 2 compact summary strip (29px): caps total dock height at 65px. */
+.ks-dock__summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 29px;
+  min-height: 29px;
+  padding: 0 6px 0 11px;
+  border-block-start: var(--hairline) solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-subtle) 58%, var(--card));
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+.ks-dock__summary:hover {
+  background: color-mix(in srgb, var(--bg-subtle) 85%, var(--card));
+}
+.ks-dock__segments {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+.ks-dock__sep {
+  flex: none;
+  color: var(--text-disabled);
+}
+.ks-dock__seg {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+.ks-dock__seg[data-tone='amber'] {
+  font-weight: var(--weight-medium);
+  color: var(--tone-amber);
+}
+.ks-dock__seg--action {
+  margin: -1px -4px;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+.ks-dock__seg--action:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.ks-dock__seg--action:focus-visible,
+.ks-dock__toggle:focus-visible,
+.ks-dock__subaction:focus-visible {
+  outline: 1.5px solid var(--focus-ring-color);
+  outline-offset: 1px;
+}
+.ks-dock__seg-dot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+}
+.ks-dock__seg-dot--amber {
+  background: var(--tone-amber-dot);
+}
+.ks-dock__seg-dot--fox {
+  background: var(--thread-fox);
+}
+.ks-dock__toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  height: 21px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: var(--weight-medium);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+.ks-dock__toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* Upward floating popover anchored 7px above the dock; never pushes thread height. */
+.ks-dock__popover {
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(100% + 7px);
+  z-index: 30;
+  overflow: hidden;
+  border-radius: 13px;
+  background: var(--popover);
+  box-shadow:
+    0 0 0 var(--hairline) var(--border-strong),
+    var(--elevation-popover);
+  animation: ks-dock-pop 160ms var(--ease-out-quint) both;
+}
+@keyframes ks-dock-pop {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.ks-dock__popover-list {
+  max-height: min(320px, 45dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ks-dock__popover-item + .ks-dock__popover-item,
+.ks-dock__popover-item + .ks-dock__group,
+.ks-dock__group + .ks-dock__popover-item,
+.ks-dock__group + .ks-dock__group {
+  border-block-start: var(--hairline) solid var(--border-subtle);
+}
+.ks-dock__sublist {
+  max-height: 132px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 3px 0 5px;
+  border-block-start: var(--hairline) solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-subtle) 42%, var(--popover));
+}
+.ks-dock__sublist[data-solo-group] {
+  padding: 4px 0;
+  border-block-start: 0;
+  background: transparent;
+}
+.ks-dock__subitem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 6px 0 35px;
+  font-size: var(--text-hint);
+  color: var(--text-secondary);
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+.ks-dock__subitem:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.ks-dock__subdot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+.ks-dock__subitem[data-acting] .ks-dock__subdot {
+  background: var(--pane-agent);
+  box-shadow: 0 0 0 2px var(--thread-fox-halo);
+}
+.ks-dock__subname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ks-dock__subaction {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--bg-hover);
+  font-size: 11.5px;
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+.ks-dock__subitem:hover .ks-dock__subaction,
+.ks-dock__subitem:focus-within .ks-dock__subaction {
+  opacity: 1;
+}
+.ks-dock__subaction:hover {
+  background: var(--bg-selected);
+}
+@media (hover: none), (pointer: coarse) {
+  .ks-dock__subaction {
+    opacity: 1;
+  }
+}
+
+/* The app's own icon, as the system draws it. */
+.ctl-app-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+}
+.ctl-app-icon img {
+  display: block;
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+}
+
+/* ---------- The pill on the surface ---------- */
+.ctl-pill {
+  display: inline-flex;
+  height: 36px;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: 11px;
+  background: var(--card);
+  box-shadow:
+    0 0 0 var(--hairline) var(--border-strong),
+    var(--elevation-popover);
+  font-size: var(--text-hint);
+  line-height: var(--text-hint--line-height);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.ctl-pill__in {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 0 5px 0 11px;
+  animation: ks-rise 280ms var(--ease-out-quint) both;
+}
+.ctl-pill__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctl-pill b {
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+}
+.ctl-pill__mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--text-primary);
+}
+.ctl-pill__asks {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--tone-amber-halo);
+  color: var(--tone-amber);
+}
+/* A held-back click or key: the pill bobs and its button lights up for a moment. */
+.ctl-pill-nudge {
+  display: inline-flex;
+  max-width: 100%;
+}
+.ctl-pill-nudge[data-nudged] {
+  animation: ctl-nudge 520ms var(--ease-out-quint);
+}
+.ctl-pill-nudge[data-nudged] [data-control-action] {
+  animation: ctl-flash 900ms ease-out;
+}
+@keyframes ctl-nudge {
+  30% {
+    transform: translateY(-3px) scale(1.035);
+  }
+}
+@keyframes ctl-flash {
+  0%,
+  40% {
+    background: var(--primary-from);
+    color: var(--primary-foreground);
+  }
+}
+
+/* The room the pill moves in: its pane inset by 12px, which is also what the browser's pill view
+   keeps around the pill for its shadow. The pill rests centred at the bottom, `--ctl-dock-rest`
+   above the room's edge, until it is dragged by anything but its buttons. */
+.ctl-dock-field {
+  position: absolute;
+  inset: 12px;
+  pointer-events: none;
+}
+.ctl-dock {
+  position: absolute;
+  bottom: var(--ctl-dock-rest, 2px);
+  left: 50%;
+  display: flex;
+  width: max-content;
+  max-width: 100%;
+  translate: -50% 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  pointer-events: auto;
+}
+.ctl-dock [data-slot='button'] {
+  cursor: default;
+}
+.ctl-dock[data-dragging],
+.ctl-dock[data-dragging] * {
+  cursor: grabbing;
+}
+/* In a view sized to the pill alone, the pill fills it and is not moved. */
+.ctl-dock[data-still] {
+  top: 0;
+  bottom: auto;
+  left: 0;
+  translate: none;
+  cursor: default;
+}
+/* On a surface Kettu draws in an overlay: as wide as its content needs and never wider than the
+   surface, so the overlay sized to the pill never squeezes it. */
+.ctl-overlay-field .ctl-dock {
+  max-width: calc(var(--surface-width) - 24px);
+}
+
+/* ---------- The bubble at a held-back click ---------- */
+.ctl-bubble {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: max-content;
+  max-width: 300px;
+  padding: 9px 7px 9px 12px;
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow:
+    0 0 0 var(--hairline) var(--border-strong),
+    var(--elevation-popover);
+  translate: -50% calc(-100% - 14px);
+  animation: ctl-bubble-in 260ms var(--ease-out-quint) both;
+}
+.ctl-bubble[data-below] {
+  translate: -50% 14px;
+}
+.ctl-bubble::after {
+  content: '';
+  position: absolute;
+  left: calc(50% + var(--ctl-bubble-tip, 0px));
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  translate: -50% 0;
+  rotate: 45deg;
+  background: var(--card);
+  box-shadow: var(--hairline) var(--hairline) 0 0 var(--border-strong);
+}
+.ctl-bubble[data-below]::after {
+  top: -5px;
+  bottom: auto;
+  box-shadow: calc(var(--hairline) * -1) calc(var(--hairline) * -1) 0 0 var(--border-strong);
+}
+.ctl-bubble__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-size: var(--text-hint);
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+.ctl-bubble__text b {
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+}
+.ctl-bubble[data-leaving] {
+  animation: ctl-bubble-out 200ms ease-in both;
+}
+@keyframes ctl-bubble-in {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+    transform: translateY(6px) scale(0.97);
+  }
+}
+@keyframes ctl-bubble-out {
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+/* Where the click landed. */
+.ctl-click {
+  position: absolute;
+  z-index: 6;
+  width: 26px;
+  height: 26px;
+  margin: -13px 0 0 -13px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--text-tertiary);
+  pointer-events: none;
+  animation: ctl-click 420ms ease-out forwards;
+}
+@keyframes ctl-click {
+  from {
+    transform: scale(0.4);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.2);
+    opacity: 0;
+  }
+}
+
+/* ---------- The agent's pointer ---------- */
+/* affectUI's pointer in the fox, with its flag; a click rings around its tip. */
+.ctl-pointer.ui-agc {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  container-type: normal;
+  pointer-events: none;
+  --ui-agc-glide: 620ms;
+  --ui-agc-flag: var(--pane-fox);
+  --ui-agc-flag-ink: var(--on-fill);
+  --ui-agc-edge: linear-gradient(var(--pane-fox), var(--pane-fox));
+}
+/* A small name tag rather than affectUI's card, so it hides little of the page. */
+.ctl-pointer.ui-agc .ui-agc__flag {
+  top: 17px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  box-shadow: 0 2px 6px -2px color-mix(in srgb, var(--pane-fox) 50%, transparent);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+}
+.ctl-pointer__ring {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 26px;
+  height: 26px;
+  margin: -13px 0 0 -13px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--pane-fox);
+  pointer-events: none;
+  /* It rings as the pointer gets there. */
+  animation: ctl-ring 520ms ease-out 300ms both;
+}
+@keyframes ctl-ring {
+  from {
+    scale: 0.3;
+    opacity: 0;
+  }
+  10% {
+    opacity: 1;
+  }
+  to {
+    scale: 1.4;
+    opacity: 0;
+  }
+}
+
+/* ---------- The light along a surface an agent uses ---------- */
+/* Inside: along the inner edge of what fills its view, such as a page. Outside: around a thing Kettu
+   shows, such as a phone or an app's window, never over its content. The colors turn on a layer of
+   their own inside each ring, so nothing repaints while they turn. */
+.ctl-light {
+  --ctl-light-w: 10px;
+  --ctl-light-r: 12px;
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  border-radius: var(--ctl-light-r);
+  pointer-events: none;
+  container-type: size;
+}
+.ctl-light[data-place='inside'] {
+  overflow: hidden;
+}
+.ctl-light[data-place='outside'] {
+  --ctl-light-pad: 64px;
+  inset: calc(var(--ctl-light-pad) * -1);
+  border: var(--ctl-light-pad) solid transparent;
+  border-radius: calc(var(--ctl-light-r) + var(--ctl-light-pad));
+  mask:
+    linear-gradient(black 0 0) padding-box,
+    linear-gradient(black 0 0);
+  mask-composite: exclude;
+}
+.ctl-light__part {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--ctl-light-r);
+}
+/* A ring drawn as a border, so its inner edge follows the corner's radius. */
+.ctl-light__ring {
+  position: absolute;
+  inset: 0;
+  border: var(--ctl-light-ring, 1px) solid transparent;
+  border-radius: inherit;
+  mask:
+    linear-gradient(black 0 0) padding-box,
+    linear-gradient(black 0 0);
+  mask-composite: exclude;
+}
+.ctl-light__spin {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: calc(142cqmax + 80px);
+  height: calc(142cqmax + 80px);
+  translate: -50% -50%;
+  background: conic-gradient(
+    var(--control-light-1),
+    var(--control-light-2) 25%,
+    var(--control-light-3) 50%,
+    var(--control-light-4) 75%,
+    var(--control-light-1)
+  );
+  animation: ctl-light-turn 14s linear infinite;
+}
+.ctl-light__glow {
+  opacity: var(--control-light-glow);
+  filter: blur(14px);
+  mix-blend-mode: var(--control-light-blend);
+  --ctl-light-ring: var(--ctl-light-w);
+}
+.ctl-light__core {
+  opacity: var(--control-light-core);
+  filter: blur(3px);
+  mix-blend-mode: var(--control-light-blend);
+  --ctl-light-ring: calc(var(--ctl-light-w) * 0.32);
+}
+.ctl-light__rim {
+  opacity: 0.55;
+  --ctl-light-ring: 1.5px;
+}
+.ctl-light__rim .ctl-light__spin {
+  background: conic-gradient(
+    var(--control-light-1),
+    transparent 12%,
+    transparent 22%,
+    var(--control-light-2) 32%,
+    var(--control-light-3) 42%,
+    transparent 54%,
+    transparent 64%,
+    var(--control-light-4) 76%,
+    var(--control-light-1)
+  );
+}
+/* Each action: a flare where it lands. */
+.ctl-light__flare {
+  filter: blur(14px);
+  mix-blend-mode: var(--control-light-blend);
+  animation: ctl-light-flare 1100ms var(--ease-out-quint) both;
+  --ctl-light-ring: 22px;
+}
+.ctl-light__flare .ctl-light__ring {
+  opacity: 0.7;
+  background: radial-gradient(
+      circle 180px at var(--ctl-light-x, 50%) var(--ctl-light-y, 50%),
+      var(--control-light-1),
+      var(--control-light-2) 40%,
+      transparent 78%
+    )
+    border-box;
+}
+.ctl-light[data-place='outside'] .ctl-light__glow {
+  inset: -6px;
+  border-radius: calc(var(--ctl-light-r) + 6px);
+  opacity: 0.95;
+  filter: blur(18px);
+  --ctl-light-ring: calc(var(--ctl-light-w) * 2.2);
+}
+.ctl-light[data-place='outside'] .ctl-light__core {
+  inset: -2px;
+  border-radius: calc(var(--ctl-light-r) + 2px);
+  opacity: 0.7;
+  filter: blur(5px);
+  --ctl-light-ring: calc(var(--ctl-light-w) * 0.5);
+}
+.ctl-light[data-place='outside'] .ctl-light__rim {
+  inset: -1px;
+  border-radius: calc(var(--ctl-light-r) + 1px);
+  opacity: 0.8;
+}
+.ctl-light[data-place='outside'] .ctl-light__flare {
+  inset: -10px;
+  border-radius: calc(var(--ctl-light-r) + 10px);
+  --ctl-light-ring: 30px;
+}
+.ctl-light[data-place='outside'] .ctl-light__flare .ctl-light__ring {
+  opacity: 0.9;
+}
+@keyframes ctl-light-turn {
+  to {
+    rotate: 1turn;
+  }
+}
+@keyframes ctl-light-flare {
+  0% {
+    opacity: 0;
+  }
+  16% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* Reduce motion: the light stands still and flares nowhere; nothing bobs, glides or rings. */
+@media (prefers-reduced-motion: reduce) {
+  .ks-dock__popover,
+  .ctl-light,
+  .ctl-light *,
+  .ctl-pill__in,
+  .ctl-pill-nudge,
+  .ctl-pill-nudge *,
+  .ctl-bubble,
+  .ctl-click,
+  .ctl-pointer__ring {
+    animation: none !important;
+  }
+  .ks-dock__chev,
+  .ks-dock__subaction {
+    transition: none !important;
+  }
+  .ctl-light__flare,
+  .ctl-pointer__ring,
+  .ctl-click {
+    display: none;
+  }
+  .ctl-pointer.ui-agc {
+    --ui-agc-glide: 0ms;
+  }
+}
+:root[data-reduce-motion='always'] {
+  & :is(.ks-dock__popover, .ctl-light, .ctl-light *, .ctl-pill__in, .ctl-pill-nudge),
+  & :is(.ctl-pill-nudge *, .ctl-bubble, .ctl-click, .ctl-pointer__ring) {
+    animation: none !important;
+  }
+  & :is(.ks-dock__chev, .ks-dock__subaction) {
+    transition: none !important;
+  }
+  & :is(.ctl-light__flare, .ctl-pointer__ring, .ctl-click) {
+    display: none;
+  }
+  & .ctl-pointer.ui-agc {
+    --ui-agc-glide: 0ms;
+  }
+}

@@ -1,22 +1,16 @@
-# Agora Desktop UI Preview
-Compact browser-only design sandbox for Google AI Studio Build. Import the main branch. All test data is fictional; no real Agent, Electron, backend, login or external service is used.
+# Agora Desktop UI Preview — original renderer
+
+This repository preserves the real Agora renderer, including its original React components, icons, menus, CSS, translations, state stores, and discussion-board renderer. It uses a local simulated Windows desktop host (window.kettu) and fictional chat/project data. It does not include the Electron main process, Agent host, daemon, native integrations or account data.
 
 ## Run
-- npm install
-- npm run dev
-- npm run build
 
-## Design mapping
-| Preview file | Original source |
-| --- | --- |
-| src/tokens.css | work/agora/src/renderer/src/styles/tokens.css (original, unchanged) |
-| src/plugin-views.css | work/agora/src/renderer/src/features/plugin-views/plugin-views.css (original, unchanged) |
-| src/Discussion.tsx | features/plugin-views/list-body.tsx and detail-body.tsx (adapted markup) |
-| src/App.tsx | app/app.tsx, features/sidebar, features/shell |
-| src/Session.tsx | features/session and styles/session.css |
-| src/Board.tsx | features/board |
-| src/Pages.tsx | features/artifacts, settings, marketplace, usage, routines |
-| src/styles.css | compact layout adaptation based on original renderer tokens |
-| src/preview-data.ts | synthetic fixture shared with mobile preview |
+npm install
+npm run dev
+npm run build (Vite production bundle)
+npm run typecheck (full TypeScript check, separately)
 
-The compact components are visual adaptations, not the complete original renderer. Real RPC, agent operations, SSH, native integrations, advanced file viewers and workflow execution are intentionally omitted. The initial full export remains available in Git history. Changes in AI Studio can be mapped back to the original components using the table above. Original license files retained.
+## Design changes
+
+Edit the original source in src/renderer/src. The preview-only files are preview-entry.ts, preview-host.ts, preview-data.ts and preview-virtual.d.ts, plus standalone Vite/TypeScript configuration. UI edits can be compared against work/agora/src/renderer/src. Native actions are mocked; not every workflow is functional in a browser. AI Studio import compatibility and pixel-perfect parity with a running desktop window are not established.
+
+The previous compact visual recreation is retained in Git history (4493761), not used by this version. Upstream license files are retained.

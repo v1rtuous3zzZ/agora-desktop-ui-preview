@@ -1,0 +1,2839 @@
+import { create } from 'zustand'
+import type { Project } from '@shared/agent-host'
+import { PLUGIN_ID } from '@shared/plugins'
+import { PLUGIN_VIEW_ID, type PluginViewParams } from '@shared/plugin-views'
+import type { AgentId, HarnessId } from '@shared/thread'
+import { ARRANGEMENTS, type ArtifactArrange } from '@renderer/features/artifacts/model'
+import {
+  allPanes,
+  closePane as closePaneInLayout,
+  createLayout,
+  dropView as dropViewInLayout,
+  findPane,
+  focusPane as focusPaneInLayout,
+  focusedPane,
+  isSplit,
+  newSessionPane,
+  openBeside as openBesideInLayout,
+  paneOrder,
+  paneWithSession,
+  readLayout,
+  resizeSplit,
+  saveLayout,
+  setPaneView as setPaneViewInLayout,
+  showView as showViewInLayout,
+  type Layout,
+  type PaneView,
+  type Place,
+} from '@renderer/features/split/layout'
+import { newSessionFolder, newSessionProject } from '@renderer/features/split/new-session-project'
+import { isFolderMissing } from '@renderer/stores/projects'
+import type { RoutineExampleId } from '@renderer/features/routines/examples'
+import type { BotExampleId } from '@shared/bots'
+import { isPhoneWindow, NARROW_WINDOW } from '@renderer/features/shell/narrow'
+import { armStopGuard } from '@renderer/features/session/composer/stop-guard'
+import { hostOfPath } from '@renderer/lib/host-paths'
+import { readJson, writeJson } from '@renderer/lib/storage'
+import { useArtifactsStore } from '@renderer/stores/artifacts'
+import { useSettingsStore } from '@renderer/stores/settings-store'
+import type { SettingsSection } from '@shared/settings-catalog'
+
+type PageView =
+  // At launch, until the last session or New session replaces it.
+  | { kind: 'launch' }
+  | { kind: 'session'; sessionId: string }
+  // The New session screen; the session is created on the first send. With `noProject`, in a
+  // scratch folder of its own rather than the selected project; with `hostId`, on the host chosen
+  // before a project (null being this computer); with `parentId`, as a sub-session of that
+  // session, in its project.
+  | {
+      kind: 'new'
+      agentId: AgentId | null
+      noProject: boolean
+      hostId?: string | null
+      parentId?: string
+    }
+  | { kind: 'usage' } // the usage page, opened from the sidebar
+  // The Overview page, opened from the sidebar: every task and session that has something to say.
+  | { kind: 'overview' }
+  // The Routines page, opened from the sidebar; with a null routine id, New routine, which an
+  // example on the empty Routines page fills in.
+  | { kind: 'routines' }
+  | { kind: 'routine'; routineId: string | null; example?: RoutineExampleId }
+  // Bot workbench and create/edit configuration screens.
+  | { kind: 'bot'; botId: string }
+  | { kind: 'bot-edit'; botId: string | null; example?: BotExampleId }
+  // The Artifacts page, opened from the sidebar; with `deleted`, its Recently deleted view.
+  | { kind: 'artifacts'; deleted?: true }
+  // The Marketplace, opened from the sidebar: its directory on a tab, or with `item`, the listing
+  // of the server with that id, a step of the history of its own. `hostId`, when set, pins the
+  // page to that host (null being this computer) instead of following the window's host. `from` is
+  // the session whose side panel opened the listing, which its Back returns to.
+  | {
+      kind: 'marketplace'
+      item?: string
+      tab?: MarketplaceTab
+      hostId?: string | null
+      from?: SessionView
+    }
+  // A task's page, opened from its row in the sidebar: its flowchart (default) or timeline.
+  | { kind: 'task'; taskId: string; flow?: true }
+  // Hybrid dual-mode workflow editor (visual canvas <-> YAML <-> AI rewrite), opened on demand.
+  | { kind: 'workflow-editor'; workflowId: string | null; hostId?: string | null }
+
+/** A session as a place to return to. */
+export type SessionView = Extract<PaneView, { kind: 'session' }>
+
+/** The Marketplace directory's tabs. */
+export type MarketplaceTab =
+  'all' | 'plugins' | 'skills' | 'mcp' | 'workflow' | 'installed' | 'published'
+
+// An artifact in the viewer, which Back leaves for what the main area showed before; `history`
+// opens it with its version history.
+export type MainView =
+  PageView | { kind: 'artifact'; id: string; back: PageView; history?: boolean }
+
+/** A page that shows alone in the main area while the split waits. */
+type Page = Exclude<MainView, { kind: 'launch' | 'session' | 'new' }>
+
+/** What a step of the history shows. */
+export type HistoryView = MainView | PaneView
+
+/** A page of Settings as a place of the history: a section's, or one of its items'. */
+export interface SettingsPlace {
+  kind: 'settings'
+  section: SettingsSection
+  item: string | null
+}
+
+/** What the window showed: Settings' page while it was open, else what the main area showed. */
+export type HistoryPlace = MainView | SettingsPlace
+
+/**
+ * A step of the history: what the window showed before a change, as much as the change replaced:
+ * the page shown alone, the views of the panes it changed, the pane in focus, and Settings when
+ * the change opened, closed or moved it. `place` names what showed, for the history's lists, and
+ * `at` is when it was left.
+ */
+export interface Step {
+  page: Page | null
+  panes: { id: string; view: PaneView }[]
+  focus: string
+  settings?: ViewStore['settings']
+  place: HistoryPlace
+  at: number
+}
+
+// The No project and Pinned groups' keys in `collapsedProjects`, which no folder's path can take.
+export const NO_PROJECT_GROUP = 'no-project'
+export const PINNED_GROUP = 'pinned'
+
+/** This computer as the host the sidebar is narrowed to, which has no id of its own. */
+export const THIS_COMPUTER = 'this-computer'
+
+/**
+ * What the side panel shows: the kind of its row's selected tab, or `surfaces`, the side panel's
+ * list, while no tab is selected. A session has several terminals, browser pages and devices, and
+ * one of each other kind.
+ */
+export type SidePane =
+  | 'terminal'
+  | 'files'
+  | 'git'
+  | 'gitGraph'
+  | 'browser'
+  | 'devices'
+  | 'surfaces'
+  | 'computer'
+  | 'requests'
+  | 'file'
+  | 'diff'
+  | 'artifact'
+  | 'plugin'
+  | 'board'
+  | 'sideChat'
+
+/**
+ * The kinds opened from a list, each a tab of its own: files, their changes, artifacts and the
+ * panes of plugins.
+ */
+export type DocKind = 'file' | 'diff' | 'artifact' | 'plugin'
+
+/** The kinds a session has one tab of. */
+export type SingleTab = Exclude<SidePane, 'terminal' | 'browser' | 'devices' | 'surfaces' | DocKind>
+
+/** What a file, diff or artifact tab shows; `id` tells it from the others of its kind. */
+export type DocTarget =
+  | {
+      kind: 'file'
+      /** The file's path: relative to the project, encoded `root\0path` for another root, or absolute in the session agent's folder. */
+      id: string
+      /** Workspace root when opening a file from an added folder of a multi-folder project. */
+      root?: string
+      /** Path relative to `root` when `root` differs from the panel's primary projectPath. */
+      filePath?: string
+      /** For a file of that folder, the session it is read through. */
+      agent?: { sessionId: string; agentId: AgentId }
+    }
+  | {
+      kind: 'diff'
+      id: string
+      /** Relative to the repository root, as git names it. */
+      path: string
+      oldPath: string | null
+      /** The commit, or null for the working tree against HEAD. */
+      ref: string | null
+      /** The same file as the project names it, or null when it lies outside the project. */
+      projectFile: string | null
+      /** Repository root when viewing a diff from a sub-repository or added repository folder. */
+      repoPath?: string
+    }
+  | { kind: 'artifact'; id: string }
+  | {
+      // A pane of a plugin, which draws one of its views; `id` joins the plugin's and the view's.
+      kind: 'plugin'
+      id: string
+      pluginId: string
+      viewId: string
+      params?: PluginViewParams
+    }
+
+/** A tab of those kinds; the preview tab is the one the next single click replaces. */
+export type DocTab = DocTarget & { preview: boolean }
+
+const DOC_KINDS: readonly SidePane[] = ['file', 'diff', 'artifact', 'plugin']
+
+export function isDocKind(pane: SidePane | null | undefined): pane is DocKind {
+  return !!pane && DOC_KINDS.includes(pane)
+}
+
+/** A tab's key in the row: its kind, then its id within the kind. */
+export function docKey(tab: Pick<DocTab, 'kind' | 'id'>): string {
+  return `${tab.kind}:${tab.id}`
+}
+
+const SINGLE_TABS: readonly SidePane[] = [
+  'files',
+  'git',
+  'gitGraph',
+  'board',
+  'sideChat',
+  'requests',
+  'computer',
+]
+
+export function isSingleTab(pane: SidePane | null | undefined): pane is SingleTab {
+  return !!pane && SINGLE_TABS.includes(pane)
+}
+
+// No session id takes these forms, so New session's and task pages' panels have keys of their own.
+const NEW_SESSION_PANEL = 'new-session:'
+const TASK_PANEL = 'task:'
+
+/** How many sessions' open panes a restart brings back; the most recently changed win. */
+const REMEMBERED_PANELS = 200
+
+/** Which list fills the sidebar body under the top menu. */
+export type SidebarView = 'projects' | 'activity'
+
+export type { SettingsSection }
+
+/** Where the terminal docks relative to the session main area. */
+export type TerminalPlacement = 'side' | 'bottom'
+
+/** Validates a persisted terminal placement, defaulting existing and invalid values to `'side'`. */
+export function readTerminalPlacement(value: unknown): TerminalPlacement {
+  return value === 'bottom' ? 'bottom' : 'side'
+}
+
+/** Where the session board sits relative to the thread: floating cards or side panel tab. */
+export type BoardPlacement = 'floating' | 'side'
+
+/** Validates a persisted board placement, defaulting existing and invalid values to `'floating'`. */
+export function readBoardPlacement(value: unknown): BoardPlacement {
+  return value === 'side' ? 'side' : 'floating'
+}
+
+/** Whether newly created sessions automatically open the right-hand session board. */
+export type NewSessionBoardMode = 'off' | 'wide' | 'last'
+
+/** Validates a persisted new-session board mode, defaulting existing and invalid values to `'off'`. */
+export function readNewSessionBoardMode(value: unknown): NewSessionBoardMode {
+  return value === 'wide' || value === 'last' ? value : 'off'
+}
+
+/** Fallback tab when moving the terminal out of a side panel that may still hold other tabs. */
+export type SidePanelFallback = SidePane | { docKey: string } | null
+
+interface ViewStore {
+  /** The regular New session draft's choices, kept while another view replaces its pane. */
+  newSessionDraft: Extract<PaneView, { kind: 'new' }> | null
+  projectPath: string | null
+  main: MainView
+  /** Columns of panes, and the pane in focus; the pane's view mirrors `main`. */
+  layout: Layout
+  /** The panes the split has room to show, as it measures its box. */
+  visiblePanes: string[]
+  /**
+   * `section` is the page shown while open and the one to return to; null until one is chosen.
+   * `item` is the page of one item of the section, such as an agent's or a server's, instead of
+   * the list.
+   */
+  settings: {
+    open: boolean
+    section: SettingsSection | null
+    item: string | null
+    /** A row to scroll to and flash once its page shows, as an agent's open_settings asks. */
+    row?: string | null
+  }
+  /** The shortcuts dialog, over whatever the window shows. Not persisted. */
+  shortcutsOpen: boolean
+  /** Search, over whatever the window shows. Not persisted. */
+  searchOpen: boolean
+  /** Initial scope and query for the next Search open, cleared when it closes. */
+  searchInit: { scope?: string; query?: string } | null
+  /** Whether the sidebar body shows the project list or the Activity view. Not persisted. */
+  sidebarView: SidebarView
+  /** Back and Forward through what the main area showed, nearest last. Not persisted. */
+  history: { back: Step[]; forward: Step[] }
+  sidebarCollapsed: boolean
+  /** The sidebar as a drawer over a narrow window, apart from its collapsed state. Not persisted. */
+  sidebarDrawer: boolean
+  /**
+   * The collapsed sidebar floating over a wide window while the pointer is on its toggle or on it;
+   * `closing` while it fades out. Not persisted.
+   */
+  sidebarPeek: 'open' | 'closing' | null
+  /** Groups the user collapsed, by path, `NO_PROJECT_GROUP` or `PINNED_GROUP`; open by default. */
+  collapsedProjects: Record<string, true>
+  /** The one host the sidebar lists, by id or `THIS_COMPUTER`; null lists every host. */
+  hostFilter: string | null
+  /**
+   * The order the user dragged the sidebar's hosts into, by id or `THIS_COMPUTER`; empty until
+   * then. It is this window's, since each computer connects to hosts of its own.
+   */
+  hostOrder: string[]
+  /** Parent sessions the user collapsed or expanded; others follow activity. */
+  expandedParents: Record<string, boolean>
+  /** Groups whose every row shows, past the first few; by the group's key. Not persisted. */
+  allRowsShown: Record<string, true>
+  /** Whether a session's sub-agents list and count the finished ones too, not only running ones. */
+  showFinishedSubagents: boolean
+  /**
+   * The row being renamed and its group, whose end shows the rename keys. A row's own id, so one
+   * still saving its name does not clear another's. Not persisted.
+   */
+  renamingIn: { scope: string; row: string } | null
+  /**
+   * What each open side panel shows, a session's by its id or New session's by `newSessionPanel`;
+   * none when the panel is closed.
+   */
+  sidePane: Record<string, SidePane>
+  /** What each closed panel showed last, which its button opens again. */
+  sideLast: Record<string, SidePane>
+  /** Per panel, the one-per-session tabs its row holds, in the order they opened. */
+  sideTabs: Record<string, SingleTab[]>
+  /** Per panel, the keys of its row's tabs as last shown: as they opened, then as dragged. */
+  sideOrder: Record<string, string[]>
+  /** Per panel, its file, diff and artifact tabs; at most one of them is the preview tab. */
+  sideDocs: Record<string, DocTab[]>
+  /** Per panel, the key of the non-file doc tab it shows, or showed last. */
+  sideDoc: Record<string, string>
+  /** Per panel, the key of the active file tab inside the unified Files workspace. */
+  sideFile: Record<string, string>
+  /** A canvas page asked to be shown in a panel's artifact pane, until it is. Not persisted. */
+  sideArtifactPage: Record<string, ArtifactPageRequest>
+  sidePaneMaximized: boolean
+  /** Where terminals dock: beside the session in the side panel, or below the session main area. */
+  terminalPlacement: TerminalPlacement
+  /** Panels whose bottom terminal dock is open while `terminalPlacement === 'bottom'`. */
+  bottomTerminalOpen: Record<string, true>
+  /** Where the board renders: floating cards beside the thread, or docked in the side panel. */
+  boardPlacement: BoardPlacement
+  /** Whether newly created sessions automatically open the right-hand board. */
+  newSessionBoardMode: NewSessionBoardMode
+  /** Most recent explicit user open/close state for the session board, used by `'last'` mode. */
+  boardLastOpen: boolean
+  /** Sessions whose floating board rail is open while `boardPlacement === 'floating'`. */
+  floatingBoardOpen: Record<string, true>
+  /** Explicit board open/close override recorded on a New session draft panel before handoff (not persisted). */
+  boardDraftChoice: Record<string, boolean>
+  /** Session panels currently too narrow to show floating board cards beside the thread (not persisted). */
+  narrowBoardPanels: Record<string, true>
+  /** How the Artifacts page groups and sorts, for the whole app. */
+  artifactsView: { arrange: ArtifactArrange }
+}
+
+interface Persisted {
+  projectPath: string | null
+  lastSessionId: string | null
+  sidebarCollapsed: boolean
+  collapsedProjects: Record<string, true>
+  hostFilter?: string | null
+  hostOrder?: string[]
+  expandedParents: Record<string, boolean>
+  showFinishedSubagents?: boolean
+  /** Per panel; the per-project `sidePane` of earlier versions is not read. */
+  sidePanes?: Record<string, SidePane>
+  sideLast?: Record<string, SidePane>
+  sideTabs?: Record<string, SingleTab[]>
+  sideOrder?: Record<string, string[]>
+  sideDocs?: Record<string, DocTab[]>
+  sideDoc?: Record<string, string>
+  sideFile?: Record<string, string>
+  /** Earlier versions had one artifact tab per panel, which showed this artifact. */
+  sideArtifact?: Record<string, string>
+  terminalPlacement?: TerminalPlacement
+  bottomTerminals?: Record<string, true>
+  boardPlacement?: BoardPlacement
+  newSessionBoardMode?: NewSessionBoardMode
+  boardLastOpen?: boolean
+  floatingBoardOpen?: Record<string, true>
+  /** One pane per column, the pane in focus; read back as the split a restart opens. */
+  layout?: unknown
+  /** Under a new name since the page went flat: every run saved the old grouping as it was. */
+  artifactsDisplay?: { arrange?: string; group?: string; sort?: string }
+}
+
+const KEY = 'view:v1'
+const saved = readJson<Partial<Persisted>>(KEY, {})
+
+/** A layout stored by an earlier run, as it was written; `restoredLayout` reads it. */
+export const savedLayout: unknown = saved.layout
+/** The session an earlier run showed, for saves made before the split view. */
+export const lastSessionId = saved.lastSessionId ?? null
+
+export const useViewStore = create<ViewStore>()(() => ({
+  newSessionDraft: null,
+  projectPath: saved.projectPath ?? null,
+  main: { kind: 'launch' },
+  layout: readLayout(saved.layout) ?? createLayout(),
+  visiblePanes: [],
+  settings: { open: false, section: null, item: null },
+  shortcutsOpen: false,
+  searchOpen: false,
+  searchInit: null,
+  sidebarView: 'projects',
+  history: { back: [], forward: [] },
+  sidebarCollapsed: saved.sidebarCollapsed ?? false,
+  sidebarDrawer: false,
+  sidebarPeek: null,
+  collapsedProjects: saved.collapsedProjects ?? {},
+  hostFilter: typeof saved.hostFilter === 'string' ? saved.hostFilter : null,
+  hostOrder: Array.isArray(saved.hostOrder)
+    ? saved.hostOrder.filter((id): id is string => typeof id === 'string')
+    : [],
+  expandedParents: saved.expandedParents ?? {},
+  allRowsShown: {},
+  showFinishedSubagents: saved.showFinishedSubagents === true,
+  renamingIn: null,
+  ...savedPanels(saved),
+  newSessionBoardMode: readNewSessionBoardMode(saved.newSessionBoardMode),
+  boardLastOpen: saved.boardLastOpen === true,
+  boardDraftChoice: {},
+  narrowBoardPanels: {},
+  sideArtifactPage: {},
+  sidePaneMaximized: false,
+  artifactsView: { arrange: savedArrange(saved.artifactsDisplay) },
+}))
+
+type SidePanels = Pick<
+  ViewStore,
+  | 'sidePane'
+  | 'sideLast'
+  | 'sideTabs'
+  | 'sideOrder'
+  | 'sideDocs'
+  | 'sideDoc'
+  | 'sideFile'
+  | 'terminalPlacement'
+  | 'bottomTerminalOpen'
+  | 'boardPlacement'
+  | 'floatingBoardOpen'
+>
+
+/** Picks the nearest tab in `panel` other than `exclude`, or null when none remains. */
+function defaultFallbackExcluding(
+  s: Pick<ViewStore, 'sideOrder' | 'sideTabs' | 'sideDocs'>,
+  panel: string,
+  exclude: 'terminal' | 'board',
+): SidePanelFallback {
+  const order = s.sideOrder[panel] ?? []
+  const lastExcluded = order.findLastIndex((key) => key.startsWith(`${exclude}:`))
+  const singleTabs = new Set<string>(s.sideTabs[panel] ?? [])
+  const docKeys = new Set((s.sideDocs[panel] ?? []).map(docKey))
+  const others = order
+    .map((key, index) => ({
+      key,
+      kind: key.slice(0, key.indexOf(':')) as SidePane,
+      index,
+    }))
+    .filter((other) => {
+      if (other.kind === exclude) return false
+      if (isDocKind(other.kind)) return docKeys.has(other.key)
+      if (other.kind === 'browser' || other.kind === 'devices') return true
+      return singleTabs.has(other.kind)
+    })
+  const next = others.find((other) => other.index > lastExcluded) ?? others.at(-1)
+  if (next) return isDocKind(next.kind) ? { docKey: next.key } : next.kind
+  if (s.sideDocs[panel]?.[0]) return { docKey: docKey(s.sideDocs[panel][0]) }
+  const firstTab = (s.sideTabs[panel] ?? []).find((tab) => tab !== exclude)
+  if (firstTab) return firstTab
+  return null
+}
+
+/** Moves any active `paneKind` tab in `sidePane`/`sideLast` out when undocking it from the side panel. */
+function undockKindFromSaved(
+  panels: {
+    sidePane: Record<string, SidePane>
+    sideLast: Record<string, SidePane>
+    sideTabs: Record<string, SingleTab[]>
+    sideOrder: Record<string, string[]>
+    sideDocs: Record<string, DocTab[]>
+    sideDoc: Record<string, string>
+  },
+  kind: 'terminal' | 'board',
+  onShown?: (panel: string) => void,
+): void {
+  for (const [panel, pane] of Object.entries(panels.sidePane)) {
+    if (pane !== kind) continue
+    onShown?.(panel)
+    const fallback = defaultFallbackExcluding(panels, panel, kind)
+    if (!fallback) {
+      delete panels.sidePane[panel]
+    } else if (typeof fallback === 'object') {
+      const fallbackKind = fallback.docKey.slice(0, fallback.docKey.indexOf(':')) as SidePane
+      panels.sidePane[panel] = fallbackKind
+      panels.sideDoc[panel] = fallback.docKey
+    } else {
+      panels.sidePane[panel] = fallback
+    }
+  }
+  for (const [panel, pane] of Object.entries(panels.sideLast)) {
+    if (pane === kind) delete panels.sideLast[panel]
+  }
+}
+
+/**
+ * The side panels as saved. A save from before every pane was a tab has no row, so the pane it
+ * showed becomes its row's tab; one from before a panel held several artifacts has its one
+ * artifact tab as the first of them. Earlier saves that showed a `file` tab directly on the
+ * surface row migrate into the unified `files` workspace. A pane whose tab is gone is dropped.
+ */
+function savedPanels(from: Partial<Persisted>): SidePanels {
+  const sideDocs: Record<string, DocTab[]> = {}
+  for (const [panel, docs] of Object.entries(from.sideDocs ?? {})) {
+    if (!Array.isArray(docs)) continue
+    const kept = docs.filter(validPluginTab)
+    if (kept.length > 0) sideDocs[panel] = kept
+  }
+  const sideDoc = { ...from.sideDoc }
+  const sideFile = { ...from.sideFile }
+  const sideOrder = { ...from.sideOrder }
+  for (const [panel, id] of Object.entries(from.sideArtifact ?? {})) {
+    if (sideDocs[panel] || !id) continue
+    const tab: DocTab = { kind: 'artifact', id, preview: false }
+    sideDocs[panel] = [tab]
+    sideDoc[panel] = docKey(tab)
+    // The one artifact tab had a key without an id.
+    const order = sideOrder[panel]
+    if (order) sideOrder[panel] = order.map((key) => (key === 'artifact:' ? docKey(tab) : key))
+  }
+  // Migrate active `file:` doc keys into `sideFile` so files stay inside the Files workspace.
+  for (const [panel, key] of Object.entries(sideDoc)) {
+    if (key.startsWith('file:')) {
+      if (!sideFile[panel]) sideFile[panel] = key
+      delete sideDoc[panel]
+    }
+  }
+  for (const panel of Object.keys(sideDoc)) {
+    if (!sideDocs[panel]?.some((tab) => docKey(tab) === sideDoc[panel])) delete sideDoc[panel]
+  }
+  for (const panel of Object.keys(sideFile)) {
+    if (!sideDocs[panel]?.some((tab) => tab.kind === 'file' && docKey(tab) === sideFile[panel])) {
+      delete sideFile[panel]
+    }
+  }
+  const held = (panel: string, pane: SidePane) =>
+    !isDocKind(pane) || sideDoc[panel]?.startsWith(`${pane}:`)
+  const migratePane = (pane: SidePane): SidePane => (pane === 'file' ? 'files' : pane)
+  const panes = (given: Record<string, SidePane> | undefined) =>
+    Object.fromEntries(
+      Object.entries(given ?? {})
+        .map(([panel, pane]) => [panel, migratePane(pane)] as const)
+        .filter(([panel, pane]) => held(panel, pane)),
+    )
+  const sidePane = panes(from.sidePanes)
+  const sideLast = panes(from.sideLast)
+  const sideTabs: Record<string, SingleTab[]> = {}
+  for (const [panel, tabs] of Object.entries(from.sideTabs ?? {})) {
+    const kept = tabs.filter((tab) => isSingleTab(tab))
+    if (kept.length > 0) sideTabs[panel] = kept
+  }
+  for (const [panel, pane] of [...Object.entries(sideLast), ...Object.entries(sidePane)]) {
+    if (isSingleTab(pane) && !sideTabs[panel]?.includes(pane)) {
+      sideTabs[panel] = [...(sideTabs[panel] ?? []), pane]
+    }
+  }
+  const terminalPlacement = readTerminalPlacement(from.terminalPlacement)
+  const bottomTerminalOpen: Record<string, true> = {}
+  if (from.bottomTerminals && typeof from.bottomTerminals === 'object') {
+    for (const [panel, open] of Object.entries(from.bottomTerminals)) {
+      if (open === true) bottomTerminalOpen[panel] = true
+    }
+  }
+  const boardPlacement = readBoardPlacement(from.boardPlacement)
+  const floatingBoardOpen: Record<string, true> = {}
+  // Legacy persisted `floatingBoardClosed` opt-out entries are ignored now that floating boards
+  // start closed by default.
+  if (from.floatingBoardOpen && typeof from.floatingBoardOpen === 'object') {
+    for (const [panel, open] of Object.entries(from.floatingBoardOpen)) {
+      if (open === true) floatingBoardOpen[panel] = true
+    }
+  }
+  const panels = { sidePane, sideLast, sideTabs, sideOrder, sideDocs, sideDoc }
+  // Keep side and bottom terminal state consistent if persisted state mixed them.
+  if (terminalPlacement === 'bottom') {
+    undockKindFromSaved(panels, 'terminal', (panel) => {
+      bottomTerminalOpen[panel] = true
+    })
+  } else {
+    for (const panel of Object.keys(bottomTerminalOpen)) delete bottomTerminalOpen[panel]
+  }
+  // Keep side and floating board state consistent if persisted state mixed them.
+  if (boardPlacement === 'floating') {
+    undockKindFromSaved(panels, 'board', (panel) => {
+      floatingBoardOpen[panel] = true
+    })
+  } else {
+    for (const panel of Object.keys(floatingBoardOpen)) delete floatingBoardOpen[panel]
+  }
+  return {
+    sidePane,
+    sideLast,
+    sideTabs,
+    sideOrder,
+    sideDocs,
+    sideDoc,
+    sideFile,
+    terminalPlacement,
+    bottomTerminalOpen,
+    boardPlacement,
+    floatingBoardOpen,
+  }
+}
+
+/** Whether a saved tab can be one: any tab but a plugin's, which must name a plugin and its view. */
+function validPluginTab(tab: DocTab): boolean {
+  if (tab.kind !== 'plugin') return true
+  return (
+    PLUGIN_ID.test(String(tab.pluginId)) &&
+    PLUGIN_VIEW_ID.test(String(tab.viewId)) &&
+    tab.id === pluginPaneId(tab.pluginId, tab.viewId)
+  )
+}
+
+/** The arrangement saved, or the one an earlier run's grouping and sort come closest to. */
+function savedArrange(saved: Persisted['artifactsDisplay']): ArtifactArrange {
+  if (ARRANGEMENTS.includes(saved?.arrange as ArtifactArrange)) {
+    return saved!.arrange as ArtifactArrange
+  }
+  if (saved?.group === 'project-session') return 'project'
+  return saved?.sort === 'name' ? 'name' : 'recent'
+}
+
+function remembered<T>(panels: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(Object.entries(panels).slice(-REMEMBERED_PANELS))
+}
+
+let saveTimer: ReturnType<typeof setTimeout> | undefined
+useViewStore.subscribe((state) => {
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(() => {
+    const persisted: Persisted = {
+      projectPath: state.projectPath,
+      lastSessionId: state.main.kind === 'session' ? state.main.sessionId : null,
+      sidebarCollapsed: state.sidebarCollapsed,
+      collapsedProjects: state.collapsedProjects,
+      hostFilter: state.hostFilter,
+      hostOrder: state.hostOrder,
+      expandedParents: state.expandedParents,
+      showFinishedSubagents: state.showFinishedSubagents,
+      sidePanes: remembered(state.sidePane),
+      sideLast: remembered(state.sideLast),
+      sideTabs: remembered(state.sideTabs),
+      sideOrder: remembered(state.sideOrder),
+      sideDocs: remembered(state.sideDocs),
+      sideDoc: remembered(state.sideDoc),
+      sideFile: remembered(state.sideFile),
+      terminalPlacement: state.terminalPlacement,
+      bottomTerminals: remembered(state.bottomTerminalOpen),
+      boardPlacement: state.boardPlacement,
+      newSessionBoardMode: state.newSessionBoardMode,
+      boardLastOpen: state.boardLastOpen,
+      floatingBoardOpen: remembered(state.floatingBoardOpen),
+      layout: saveLayout(state.layout),
+      artifactsDisplay: state.artifactsView,
+    }
+    writeJson(KEY, persisted)
+  }, 300)
+})
+
+useViewStore.subscribe((state, previous) => {
+  if (!state.sidebarDrawer && previous.sidebarDrawer) armStopGuard()
+})
+
+/** Whether the main area shows sessions, New session or a session being created. */
+export function sessionsShown(main: MainView): boolean {
+  return main.kind === 'session' || main.kind === 'new'
+}
+
+/** The main view and selected project of the pane in focus. */
+function mirror(s: ViewStore, layout: Layout): Pick<ViewStore, 'main' | 'projectPath'> {
+  const view = focusedPane(layout).view
+  if (view.kind === 'session') {
+    return { main: { kind: 'session', sessionId: view.sessionId }, projectPath: view.projectPath }
+  }
+  return {
+    main: {
+      kind: 'new',
+      agentId: view.agentId,
+      noProject: view.noProject,
+      ...(view.hostId !== undefined ? { hostId: view.hostId } : {}),
+      ...(view.parentId ? { parentId: view.parentId } : {}),
+    },
+    projectPath: view.projectPath ?? s.projectPath,
+  }
+}
+
+/**
+ * A store update after the layout changed: the main view of the focus while sessions show or when
+ * asked to. The side panel follows by itself, since it is the focused pane's.
+ */
+function withLayout(s: ViewStore, layout: Layout, show = false): Partial<ViewStore> {
+  const mirroring = show || sessionsShown(s.main)
+  const changes: Partial<ViewStore> = { layout }
+  const draft = newSessionPane(layout)?.view
+  if (draft?.kind === 'new' && !draft.parentId) changes.newSessionDraft = draft
+  if (mirroring) Object.assign(changes, mirror(s, layout))
+  return changes
+}
+
+/** The key of New session's side panel in a project, which passes to the session it creates. */
+export function newSessionPanel(projectPath: string): string {
+  return `${NEW_SESSION_PANEL}${projectPath}`
+}
+
+/** Whether `panel` belongs to a New session draft screen rather than an existing session. */
+export function isNewSessionPanel(panel: string): boolean {
+  return panel.startsWith(NEW_SESSION_PANEL)
+}
+
+/** The project path encoded in a New session side panel key, or null for other panels. */
+export function newSessionPanelPath(panel: string): string | null {
+  return panel.startsWith(NEW_SESSION_PANEL) ? panel.slice(NEW_SESSION_PANEL.length) : null
+}
+
+/** Whether `panel` belongs to a task page rather than a session or New session screen. */
+export function isTaskPanel(panel: string): boolean {
+  return panel.startsWith(TASK_PANEL)
+}
+
+/** The session a panel belongs to; null for New session's and task pages'. */
+export function panelSession(panel: string): string | null {
+  return panel.startsWith(NEW_SESSION_PANEL) || panel.startsWith(TASK_PANEL) ? null : panel
+}
+
+/**
+ * The folder a pane's side panel works in: a session's project, a sub-session's parent project,
+ * or New session's chosen project (falling back to the selected or first project on its host).
+ * Null for New session with No project or without an existing project to work in.
+ */
+export function paneProjectPath(
+  view: PaneView,
+  selected: string | null = null,
+  projects?: readonly Project[],
+): string | null {
+  if (view.kind === 'session') return view.projectPath
+  if (view.noProject) return null
+  if (view.parentId) return view.projectPath
+  if (projects) {
+    const project = newSessionProject(view, selected, projects)
+    const folder = newSessionFolder(view, selected, project)
+    return project && folder && !isFolderMissing(project, folder) ? folder : null
+  }
+  return view.projectPath
+}
+
+/** Whose side panel a pane's view has: its session's, or New session's in its project. */
+export function panelOf(
+  view: PaneView,
+  selected: string | null = null,
+  projects?: readonly Project[],
+): string | null {
+  if (view.kind === 'session') return view.sessionId
+  const path = paneProjectPath(view, selected, projects)
+  return path ? newSessionPanel(path) : null
+}
+
+/** The panel the side panel shows, the pane in focus's; null at New session with No project. */
+export function shownPanel(state: ViewStore, projects?: readonly Project[]): string | null {
+  return panelOf(focusedPane(state.layout).view, state.projectPath, projects)
+}
+
+export function shownSidePane(state: ViewStore): SidePane | undefined {
+  const panel = shownPanel(state)
+  return panel ? state.sidePane[panel] : undefined
+}
+
+/** The file, diff or artifact tab the panel shows; none while it shows another kind. */
+export function shownDoc(state: ViewStore, panel: string | null): DocTab | undefined {
+  if (!panel || !isDocKind(state.sidePane[panel])) return undefined
+  const key = state.sideDoc[panel]
+  return state.sideDocs[panel]?.find((tab) => docKey(tab) === key)
+}
+
+export type FileDocTab = Extract<DocTab, { kind: 'file' }>
+
+/** The open file tabs inside the panel's unified Files workspace, in tab-bar order. */
+export function fileDocsOf(state: ViewStore, panel: string | null): FileDocTab[] {
+  if (!panel) return []
+  return (state.sideDocs[panel] ?? []).filter((tab): tab is FileDocTab => tab.kind === 'file')
+}
+
+/** The active file tab inside the panel's unified Files workspace. */
+export function shownFileTab(state: ViewStore, panel: string | null): FileDocTab | undefined {
+  if (!panel) return undefined
+  const files = fileDocsOf(state, panel)
+  if (files.length === 0) return undefined
+  const key = state.sideFile[panel]
+  return (key ? files.find((tab) => docKey(tab) === key) : undefined) ?? files[0]
+}
+
+/** Whether the panel shows this artifact's tab. */
+export function artifactShown(state: ViewStore, panel: string, id: string): boolean {
+  return state.sidePane[panel] === 'artifact' && state.sideDoc[panel] === `artifact:${id}`
+}
+
+/** The sessions the layout holds, folded panes included. */
+export function layoutSessions(layout: Layout): string[] {
+  return allPanes(layout).flatMap((pane) =>
+    pane.view.kind === 'session' ? [pane.view.sessionId] : [],
+  )
+}
+
+/**
+ * The projects the panes in view work in, joined, for their git status: a New session pane's
+ * included, which falls back to the selected or first project when it has none of its own.
+ */
+export function shownProjects(state: ViewStore, projects: readonly Project[]): string {
+  const panes = new Set(state.visiblePanes.length ? state.visiblePanes : paneOrder(state.layout))
+  const paths = allPanes(state.layout).flatMap((pane) => {
+    if (!panes.has(pane.id)) return []
+    const { view } = pane
+    const fallback =
+      view.kind === 'new'
+        ? newSessionFolder(
+            view,
+            state.projectPath,
+            newSessionProject(view, state.projectPath, projects),
+          )
+        : undefined
+    return [view.projectPath, fallback].filter((path): path is string => !!path)
+  })
+  return [...new Set(paths)].join('\n')
+}
+
+/** The projects the layout's panes work in, folded ones included. */
+export function layoutProjects(layout: Layout): string[] {
+  const paths = allPanes(layout).flatMap((pane) => {
+    const path = pane.view.projectPath
+    return path ? [path] : []
+  })
+  return [...new Set(paths)]
+}
+
+/** The sessions the host counts as seen: those of the panes in view, while sessions show. */
+export function shownLayoutSessions(state: ViewStore): string[] {
+  if (state.settings.open || !sessionsShown(state.main)) return []
+  // Before the split has measured its box, every pane counts, so a launch marks nothing unread.
+  const panes = new Set(state.visiblePanes.length ? state.visiblePanes : paneOrder(state.layout))
+  return allPanes(state.layout).flatMap((pane) =>
+    panes.has(pane.id) && pane.view.kind === 'session' && pane.view.sessionId
+      ? [pane.view.sessionId]
+      : [],
+  )
+}
+
+/** The Bot whose workbench is currently shown in front, or null when viewing another page. */
+export function shownBotId(state: Pick<ViewStore, 'main' | 'settings'>): string | null {
+  if (state.settings.open) return null
+  return state.main.kind === 'bot' ? state.main.botId : null
+}
+
+export function openSession(
+  sessionId: string,
+  projectPath: string,
+  options?: { created?: boolean },
+): void {
+  const before = useViewStore.getState()
+  if (
+    before.sidebarDrawer ||
+    before.main.kind !== 'session' ||
+    before.main.sessionId !== sessionId
+  ) {
+    armStopGuard()
+  }
+  useViewStore.setState((s) => {
+    const layoutChanges = withLayout(
+      s,
+      showViewInLayout(s.layout, { kind: 'session', sessionId, projectPath }),
+      true,
+    )
+    const nextLayout = layoutChanges.layout ?? s.layout
+    const autoBoard = options?.created
+      ? withNewSessionBoardDefault(
+          s,
+          sessionId,
+          {
+            sidePane: s.sidePane,
+            sideTabs: s.sideTabs,
+            floatingBoardOpen: s.floatingBoardOpen,
+            sidePaneMaximized: s.sidePaneMaximized,
+            focusedPanel: shownPanel({ ...s, ...layoutChanges, layout: nextLayout }),
+          },
+          undefined,
+        )
+      : {}
+    return {
+      ...layoutChanges,
+      ...autoBoard,
+      settings: { ...s.settings, open: false },
+    }
+  })
+}
+
+/**
+ * Shows the pane at that place in the split, counted in tree order; false past the last pane,
+ * which the key leaves alone.
+ */
+export function focusPaneAt(index: number): boolean {
+  const paneId = paneOrder(useViewStore.getState().layout)[index]
+  if (!paneId) return false
+  focusPane(paneId)
+  return true
+}
+
+/** Puts a pane in focus, which the main view follows while sessions show. */
+export function focusPane(paneId: string): void {
+  useViewStore.setState((s) =>
+    s.layout.focus === paneId ? s : withLayout(s, focusPaneInLayout(s.layout, paneId)),
+  )
+}
+
+/** Closes a pane; the focus goes to the pane before it, then the keyboard focus to its composer. */
+export function closeSplitPane(paneId: string, refocusComposer = false): void {
+  const { layout } = useViewStore.getState()
+  if (!isSplit(layout)) return
+  useViewStore.setState((s) => withLayout(s, closePaneInLayout(s.layout, paneId)))
+  if (refocusComposer) {
+    requestAnimationFrame(() => {
+      const focused = useViewStore.getState().layout.focus
+      const pane = document.querySelector<HTMLElement>(`[data-split-pane="${CSS.escape(focused)}"]`)
+      const composer = pane?.querySelector<HTMLElement>(
+        '[data-split-pane] .cm-content, .cm-content',
+      )
+      ;(composer ?? pane)?.focus()
+    })
+  }
+}
+
+/** Records what the split has room to show, for the host's view of the sessions. */
+export function setVisiblePanes(paneIds: string[]): void {
+  useViewStore.setState((s) => {
+    const before = s.visiblePanes
+    if (before.length === paneIds.length && before.every((id, i) => id === paneIds[i])) return s
+    return { visiblePanes: paneIds }
+  })
+}
+
+/** Keeps the shares a resize of one of the split's groups left, in that split's own shares. */
+export function setSplitShares(splitId: string, sizes: Record<string, number>): void {
+  useViewStore.setState((s) => ({ layout: resizeSplit(s.layout, splitId, sizes) }))
+}
+
+/** A view dropped at a place in the split. */
+export function dropViewAt(
+  view: PaneView,
+  place: Place,
+  size: { width: number; height: number },
+): void {
+  useViewStore.setState((s) => {
+    const layout = dropViewInLayout(s.layout, view, place, size)
+    return layout ? withLayout(s, layout, true) : s
+  })
+}
+
+/** Puts a session no pane shows to the right of, or below, the pane in focus. */
+export function openInSplit(
+  view: PaneView,
+  side: 'right' | 'bottom',
+  size: { width: number; height: number },
+): void {
+  useViewStore.setState((s) => {
+    const layout = openBesideInLayout(s.layout, view, side, size)
+    return layout ? withLayout(s, layout, true) : s
+  })
+}
+
+/** Sets what a pane shows, from its own controls. */
+export function setPaneView(paneId: string, view: PaneView): void {
+  useViewStore.setState((s) => withLayout(s, setPaneViewInLayout(s.layout, paneId, view)))
+}
+
+/**
+ * Closes the pane of a session that left the list, while the split holds others; in the only pane
+ * the main view leaves for New session as it did before a split.
+ */
+export function closeLayoutSession(sessionId: string): void {
+  useViewStore.setState((s) => {
+    if (!isSplit(s.layout)) return s
+    const pane = paneWithSession(s.layout, sessionId)
+    return pane ? withLayout(s, closePaneInLayout(s.layout, pane.id), true) : s
+  })
+}
+
+/** The pane's view now, for its own controls. */
+export function paneViewOf(paneId: string): PaneView | undefined {
+  return findPane(useViewStore.getState().layout, paneId)?.view
+}
+
+/** New session's chosen agent in a pane, which its view keeps out of focus. */
+export function paneAgent(layout: Layout, paneId: string): AgentId | null {
+  const view = findPane(layout, paneId)?.view
+  return view?.kind === 'new' ? view.agentId : null
+}
+
+/** The agent New session in a pane starts with, from its own menu. */
+export function choosePaneAgent(paneId: string, agentId: AgentId): void {
+  const view = findPane(useViewStore.getState().layout, paneId)?.view
+  if (view?.kind !== 'new') return
+  setPaneView(paneId, { ...view, agentId })
+}
+
+/** The pane that shows New session, for the session its first message creates. */
+export function newSessionAt(): string | null {
+  return newSessionPane(useViewStore.getState().layout)?.id ?? null
+}
+
+/**
+ * The session New session's first message created, in the pane that showed New session wherever
+ * the focus went meanwhile. False when that pane closed or shows something else, so the session
+ * only joins the sidebar.
+ */
+export function showCreatedSession(
+  paneId: string,
+  sessionId: string,
+  projectPath: string,
+): boolean {
+  const { layout } = useViewStore.getState()
+  const pane = findPane(layout, paneId)
+  if (!pane || pane.view.kind !== 'new') return false
+  const from = panelOf(pane.view) ?? (pane.view.noProject ? null : newSessionPanel(projectPath))
+  inPlace(() =>
+    useViewStore.setState((s) => {
+      const layoutChanges = withLayout(
+        s,
+        setPaneViewInLayout(s.layout, paneId, { kind: 'session', sessionId, projectPath }),
+        true,
+      )
+      const handedPanels = from ? handPanel(s, from, sessionId) : null
+      const explicitDraftChoice = from ? s.boardDraftChoice[from] : undefined
+      const boardDraftChoice =
+        from && from in s.boardDraftChoice
+          ? withoutKey(s.boardDraftChoice, from)
+          : s.boardDraftChoice
+      const nextLayout = layoutChanges.layout ?? s.layout
+      const autoBoard = withNewSessionBoardDefault(
+        s,
+        sessionId,
+        {
+          sidePane: handedPanels?.sidePane ?? s.sidePane,
+          sideTabs: handedPanels?.sideTabs ?? s.sideTabs,
+          floatingBoardOpen: handedPanels?.floatingBoardOpen ?? s.floatingBoardOpen,
+          sidePaneMaximized: s.sidePaneMaximized,
+          focusedPanel: shownPanel({ ...s, ...layoutChanges, layout: nextLayout }),
+        },
+        explicitDraftChoice,
+      )
+      return {
+        ...layoutChanges,
+        ...(handedPanels ?? {}),
+        ...(boardDraftChoice !== s.boardDraftChoice ? { boardDraftChoice } : {}),
+        ...autoBoard,
+      }
+    }),
+  )
+  return true
+}
+
+/** Returns a shallow copy of `record` with `key` omitted, or `record` itself when absent. */
+function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record
+  const next = { ...record }
+  delete next[key]
+  return next
+}
+
+/** New session's side panel, given to the session it created and closed for the next one. */
+function handPanel(
+  s: ViewStore,
+  from: string,
+  to: string,
+): Omit<SidePanels, 'terminalPlacement' | 'boardPlacement'> {
+  return {
+    sidePane: handed(s.sidePane, from, to),
+    sideLast: handed(s.sideLast, from, to),
+    sideTabs: handed(s.sideTabs, from, to),
+    sideOrder: handed(s.sideOrder, from, to),
+    sideDocs: handed(s.sideDocs, from, to),
+    sideDoc: handed(s.sideDoc, from, to),
+    sideFile: handed(s.sideFile, from, to),
+    bottomTerminalOpen: handed(s.bottomTerminalOpen, from, to),
+    floatingBoardOpen: handed(s.floatingBoardOpen, from, to),
+  }
+}
+
+/** The panels with what `from` had under `to`; the last changed comes last. */
+function handed<T>(panels: Record<string, T>, from: string, to: string): Record<string, T> {
+  const next = { ...panels }
+  const value = next[from]
+  delete next[from]
+  delete next[to]
+  if (value !== undefined) next[to] = value
+  return next
+}
+
+export function openOverview(): void {
+  useViewStore.setState((s) => ({
+    main: { kind: 'overview' },
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+export function openUsage(): void {
+  useViewStore.setState((s) => ({
+    main: { kind: 'usage' },
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+/** The Routines page from the sidebar: every routine. */
+export function openRoutines(): void {
+  useViewStore.setState((s) => ({
+    main: { kind: 'routines' },
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+/**
+ * A routine's page, or New routine with a null id, filled in from `example` when given; with
+ * `replace`, in place of the page shown, as New routine is by the routine it saved.
+ */
+export function openRoutine(
+  routineId: string | null,
+  { replace = false, example }: { replace?: boolean; example?: RoutineExampleId } = {},
+): void {
+  const open = () =>
+    useViewStore.setState((s) => ({
+      main: example ? { kind: 'routine', routineId, example } : { kind: 'routine', routineId },
+      settings: { ...s.settings, open: false },
+    }))
+  if (replace) inPlace(open)
+  else open()
+}
+
+/** Opens the workbench view for a specific Bot. */
+export function openBot(botId: string, { replace = false }: { replace?: boolean } = {}): void {
+  const open = () =>
+    useViewStore.setState((s) => ({
+      main: { kind: 'bot', botId },
+      settings: { ...s.settings, open: false },
+    }))
+  if (replace) inPlace(open)
+  else open()
+}
+
+/** Opens the Bot create/edit view (botId === null creates a new Bot). */
+export function openBotEditor(
+  botId: string | null,
+  { replace = false, example }: { replace?: boolean; example?: BotExampleId } = {},
+): void {
+  const open = () =>
+    useViewStore.setState((s) => ({
+      main: example ? { kind: 'bot-edit', botId, example } : { kind: 'bot-edit', botId },
+      settings: { ...s.settings, open: false },
+    }))
+  if (replace) inPlace(open)
+  else open()
+}
+
+/**
+ * The Marketplace: its directory on `tab`, All unless given, or the listing of `item`. A tab
+ * changes the page shown in place, so Back leaves the Marketplace rather than its tabs. When
+ * `hostId` is given (null being this computer), the page opens on that host rather than the
+ * window's host; navigating to a listing from a pinned Marketplace view keeps its host until a
+ * directory is opened without one or the window switches hosts. A listing opened `from` a session
+ * returns there on its Back.
+ */
+export function openMarketplace({
+  item,
+  tab,
+  hostId,
+  from,
+}: {
+  item?: string
+  tab?: MarketplaceTab
+  hostId?: string | null
+  from?: SessionView
+} = {}): void {
+  useViewStore.setState((s) => {
+    const keptHost =
+      hostId !== undefined
+        ? hostId
+        : item && s.main.kind === 'marketplace'
+          ? s.main.hostId
+          : undefined
+    return {
+      main: { ...marketplaceView(item, tab, keptHost), ...(item && from ? { from } : {}) },
+      settings: { ...s.settings, open: false },
+    }
+  })
+}
+
+/** Shows another tab of the Marketplace's directory in place, as the same step of the history. */
+export function setMarketplaceTab(tab: MarketplaceTab): void {
+  useViewStore.setState((s) =>
+    s.main.kind === 'marketplace' && !s.main.item
+      ? { main: marketplaceView(undefined, tab, s.main.hostId) }
+      : s,
+  )
+}
+
+/** Lets a Marketplace page pinned to another host follow the window's host again, in place. */
+export function unpinMarketplaceHost(): void {
+  const main = useViewStore.getState().main
+  if (main.kind !== 'marketplace' || main.hostId === undefined) return
+  inPlace(() =>
+    useViewStore.setState((s) => {
+      if (s.main.kind !== 'marketplace' || s.main.hostId === undefined) return s
+      return {
+        main: {
+          ...marketplaceView(s.main.item, s.main.tab),
+          ...(s.main.from ? { from: s.main.from } : {}),
+        },
+      }
+    }),
+  )
+}
+
+function marketplaceView(
+  item: string | undefined,
+  tab: MarketplaceTab | undefined,
+  hostId?: string | null,
+): MainView {
+  return {
+    kind: 'marketplace',
+    ...(item ? { item } : {}),
+    ...(tab && tab !== 'all' ? { tab } : {}),
+    ...(hostId !== undefined ? { hostId } : {}),
+  }
+}
+
+/** A task's page, on its flowchart by default unless `flow: false` asks for its timeline. */
+export function openTask(taskId: string, { flow = true }: { flow?: boolean } = {}): void {
+  useViewStore.setState((s) => ({
+    main: flow ? { kind: 'task', taskId, flow: true } : { kind: 'task', taskId },
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+/** Opens the dual-mode workflow editor (`workflowId === null` creates a new workflow). */
+export function openWorkflowEditor(workflowId: string | null, hostId?: string | null): void {
+  useViewStore.setState((s) => ({
+    main:
+      hostId !== undefined
+        ? { kind: 'workflow-editor', workflowId, hostId }
+        : { kind: 'workflow-editor', workflowId },
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+/** Switches the task's page between its timeline and its flowchart, as the same step. */
+export function setTaskFlow(taskId: string, flow: boolean): void {
+  useViewStore.setState((s) =>
+    s.main.kind === 'task' && s.main.taskId === taskId
+      ? { main: flow ? { kind: 'task', taskId, flow: true } : { kind: 'task', taskId } }
+      : s,
+  )
+}
+
+/** The side panel of a task's page, where the documents its steps hand in open. */
+export function taskPanel(taskId: string): string {
+  return `${TASK_PANEL}${taskId}`
+}
+
+/** The Artifacts page from the sidebar, with its whole list. */
+export function openArtifacts(): void {
+  useArtifactsStore.setState({
+    filter: '',
+    kindFilter: null,
+    projectFilter: [],
+    statusFilter: [],
+    onlyChanged: false,
+    opened: null,
+  })
+  useViewStore.setState((s) => ({
+    main: { kind: 'artifacts' },
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+/** The Artifacts page's Recently deleted view; Back returns to the list. */
+export function openRecentlyDeleted(deleted: boolean): void {
+  useViewStore.setState({
+    main: deleted ? { kind: 'artifacts', deleted: true } : { kind: 'artifacts' },
+  })
+}
+
+export function setArtifactsView(patch: Partial<ViewStore['artifactsView']>): void {
+  useViewStore.setState((s) => ({ artifactsView: { ...s.artifactsView, ...patch } }))
+}
+
+/** The page requests of the viewer in the main area, beside each panel's. */
+export const MAIN_ARTIFACT_PANEL = 'main'
+
+/**
+ * Shows an artifact in the viewer, in place of what the main area shows; `page`, a canvas page's
+ * id, or `slide`, a deck's slide from 1, is where it opens.
+ */
+export function openArtifact(
+  id: string,
+  { history = false, page, slide }: { history?: boolean; page?: string; slide?: number } = {},
+): void {
+  useViewStore.setState((s) => {
+    const sideArtifactPage = { ...s.sideArtifactPage }
+    if (page)
+      sideArtifactPage[MAIN_ARTIFACT_PANEL] = { artifactId: id, pageId: page, seq: ++pageRequests }
+    else if (slide)
+      sideArtifactPage[MAIN_ARTIFACT_PANEL] = {
+        artifactId: id,
+        pageId: '',
+        slide,
+        seq: ++pageRequests,
+      }
+    else delete sideArtifactPage[MAIN_ARTIFACT_PANEL]
+    return {
+      main: {
+        kind: 'artifact',
+        id,
+        back: s.main.kind === 'artifact' ? s.main.back : s.main,
+        ...(history && { history }),
+      },
+      settings: { ...s.settings, open: false },
+      sideArtifactPage,
+    }
+  })
+}
+
+/** The viewer's Back: to what the main area showed before the artifact. */
+export function closeArtifact(): void {
+  useViewStore.setState((s) => (s.main.kind === 'artifact' ? { main: s.main.back } : s))
+}
+
+/**
+ * Closes any open artifact viewer or side-panel artifact tab belonging to `hidden` (e.g. after
+ * switching Kettu accounts or restoring persisted panels under another account).
+ */
+export function closeHiddenArtifacts(hidden: ReadonlySet<string>): void {
+  if (hidden.size === 0) return
+  const state = useViewStore.getState()
+  if (state.main.kind === 'artifact' && hidden.has(state.main.id)) {
+    inPlace(() =>
+      useViewStore.setState((s) => {
+        if (s.main.kind !== 'artifact' || !hidden.has(s.main.id)) return s
+        const sideArtifactPage = { ...s.sideArtifactPage }
+        delete sideArtifactPage[MAIN_ARTIFACT_PANEL]
+        return { main: s.main.back, sideArtifactPage }
+      }),
+    )
+  }
+  const toClose: { panel: string; key: string }[] = []
+  for (const [panel, docs] of Object.entries(useViewStore.getState().sideDocs)) {
+    for (const tab of docs) {
+      if (tab.kind === 'artifact' && hidden.has(tab.id)) {
+        toClose.push({ panel, key: docKey(tab) })
+      }
+    }
+  }
+  for (const { panel, key } of toClose) closeDoc(panel, key)
+  useViewStore.setState((s) => {
+    let changed = false
+    const sideArtifactPage = { ...s.sideArtifactPage }
+    for (const [panel, req] of Object.entries(sideArtifactPage)) {
+      if (hidden.has(req.artifactId)) {
+        delete sideArtifactPage[panel]
+        changed = true
+      }
+    }
+    return changed ? { sideArtifactPage } : s
+  })
+}
+
+/**
+ * The New session screen, in the given project, with No project, or in the selected project; a
+ * shown one keeps its agent, and its No project unless given a project. `hostId` targets a host
+ * when opening without a project (null for this computer).
+ */
+export function openNewSession(
+  projectPath: string | null,
+  agentId: AgentId | null,
+  noProject = false,
+  hostId?: string | null,
+): void {
+  useViewStore.setState((s) => ({
+    ...withLayout(
+      s,
+      showViewInLayout(s.layout, newSessionView(s, projectPath, agentId, noProject, hostId)),
+      true,
+    ),
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+/** New session for a sub-session of `parent`, in its project, with the agent the menu chose. */
+export function openNewSubSession(
+  parent: { id: string; projectPath: string },
+  agentId: AgentId,
+): void {
+  const view: PaneView = {
+    kind: 'new',
+    agentId,
+    projectPath: parent.projectPath,
+    noProject: false,
+    parentId: parent.id,
+  }
+  useViewStore.setState((s) => ({
+    ...withLayout(s, showViewInLayout(s.layout, view), true),
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+/** Puts New session in the main area as `openNewSession` does, leaving Settings as it is. */
+export function placeNewSession(
+  projectPath: string | null,
+  agentId: AgentId | null,
+  noProject = false,
+  hostId?: string | null,
+): void {
+  useViewStore.setState((s) =>
+    withLayout(
+      s,
+      showViewInLayout(s.layout, newSessionView(s, projectPath, agentId, noProject, hostId)),
+      true,
+    ),
+  )
+}
+
+/** The regular draft's choices, with an explicitly requested project taking precedence. */
+function newSessionView(
+  s: ViewStore,
+  projectPath: string | null,
+  agentId: AgentId | null,
+  noProject: boolean,
+  requestedHostId?: string | null,
+): PaneView {
+  const draft =
+    s.main.kind === 'new' ? { ...s.main, projectPath: s.projectPath } : s.newSessionDraft
+  const kept = noProject || (projectPath === null && !!draft?.noProject)
+  // An explicitly requested project decides the host; otherwise an explicit host or the draft's choice stays.
+  const hostId =
+    projectPath !== null
+      ? undefined
+      : requestedHostId !== undefined
+        ? requestedHostId
+        : draft?.hostId
+  return {
+    kind: 'new',
+    agentId: draft ? draft.agentId : agentId,
+    noProject: kept,
+    projectPath: projectPath ?? draft?.projectPath ?? s.projectPath,
+    ...(hostId !== undefined ? { hostId } : {}),
+  }
+}
+
+function chooseNewSession(change: {
+  hostId: string | null
+  noProject: boolean
+  projectPath: string | null
+}): void {
+  useViewStore.setState((s) => {
+    const pane = newSessionPane(s.layout)
+    if (!pane || pane.view.kind !== 'new') return s
+    const view: PaneView = { ...pane.view, ...change }
+    const focused = pane.id === s.layout.focus
+    return {
+      ...withLayout(s, setPaneViewInLayout(s.layout, pane.id, view)),
+      // The image of the focused pane keeps the selected project, as the main view had it.
+      ...(focused && sessionsShown(s.main) && s.main.kind === 'new'
+        ? { projectPath: change.projectPath ?? s.projectPath }
+        : {}),
+    }
+  })
+}
+
+/** Chooses where New session starts: a project, or null for No project on `hostId` (local by default). */
+export function chooseNewSessionProject(projectPath: string | null, hostId?: string | null): void {
+  const pane = newSessionPane(useViewStore.getState().layout)
+  chooseNewSession({
+    hostId: projectPath === null ? (hostId ?? null) : hostOfPath(projectPath),
+    noProject: projectPath === null,
+    projectPath: projectPath ?? (pane?.view.kind === 'new' ? pane.view.projectPath : null),
+  })
+}
+
+/** Chooses the host New session starts on, with the project it starts in there, if it has one. */
+export function chooseNewSessionHost(hostId: string | null, projectPath: string | null): void {
+  chooseNewSession({ hostId, noProject: false, projectPath })
+}
+
+/** Without a section, shows the one shown last; with one, switches to it even when already open. */
+export function openSettings(section: SettingsSection | null = null): void {
+  // A phone shows one screen at a time, so Settings opens at its list of sections there.
+  const list = isPhoneWindow()
+  useViewStore.setState((s) => ({
+    settings: section
+      ? { open: true, section, item: null }
+      : list
+        ? { open: true, section: null, item: null }
+        : { ...s.settings, open: true },
+  }))
+}
+
+/** Opens a section at one of its items' own pages, or at the list with null. */
+export function openSettingsItem(section: SettingsSection, item: string | null): void {
+  useViewStore.setState({ settings: { open: true, section, item } })
+}
+
+/** Opens a section, or one of its items' pages, at a row, which flashes as a search result does. */
+export function openSettingsRow(section: SettingsSection, item: string | null, row: string): void {
+  useViewStore.setState({ settings: { open: true, section, item, row } })
+}
+
+/** Opens Agents at one agent's page, or at the list with null. */
+export function openAgentSettings(agent: AgentId | null): void {
+  openSettingsItem('agents', agent)
+}
+
+/** Opens Harnesses at one harness's page, or at the list with null. */
+export function openHarnessSettings(harness: HarnessId | null): void {
+  openSettingsItem('harnesses', harness)
+}
+
+/** What Esc does in Settings: from an item's page to its list, else out of Settings. */
+export function settingsBack(): void {
+  const { settings } = useViewStore.getState()
+  if (settings.item) openSettingsItem(settings.section ?? 'agents', null)
+  else if (settings.section && isPhoneWindow()) openSettings()
+  else closeSettings()
+}
+
+export function closeSettings(): void {
+  useViewStore.setState((s) => ({ settings: { ...s.settings, open: false } }))
+}
+
+/** Shows a group's every row, or its first few again. */
+export function showAllRows(key: string, shown: boolean): void {
+  useViewStore.setState((s) => {
+    const allRowsShown = { ...s.allRowsShown }
+    if (shown) allRowsShown[key] = true
+    else delete allRowsShown[key]
+    return { allRowsShown }
+  })
+}
+
+export function setShowFinishedSubagents(shown: boolean): void {
+  useViewStore.setState({ showFinishedSubagents: shown })
+}
+
+export function toggleSidebar(): void {
+  // A narrow window's sidebar is a drawer, which leaves the wide window's collapsed state alone.
+  if (window.matchMedia(NARROW_WINDOW).matches)
+    useViewStore.setState((s) => ({ sidebarDrawer: !s.sidebarDrawer }))
+  else useViewStore.setState((s) => ({ sidebarCollapsed: !s.sidebarCollapsed }))
+}
+
+/** Shows the shortcuts dialog, or closes it. */
+export function showShortcuts(open: boolean): void {
+  useViewStore.setState({ shortcutsOpen: open })
+}
+
+/** Closes the shortcuts dialog when open, and otherwise opens it unless another layer is open. */
+export function toggleShortcuts(layerOpen: boolean): void {
+  useViewStore.setState((s) =>
+    s.shortcutsOpen ? { shortcutsOpen: false } : layerOpen ? s : { shortcutsOpen: true },
+  )
+}
+
+/** Shows Search, or closes it. */
+export function showSearch(open: boolean): void {
+  useViewStore.setState({ searchOpen: open, ...(open ? {} : { searchInit: null }) })
+}
+
+/** Closes Settings when open and opens Search pre-set to a scope and optional query. */
+export function openSearch(init?: { scope?: string; query?: string }): void {
+  useViewStore.setState((s) => ({
+    searchOpen: true,
+    searchInit: init ?? null,
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+/** Closes Search when open, and otherwise opens it unless another layer is open. */
+export function toggleSearch(layerOpen: boolean): void {
+  useViewStore.setState((s) =>
+    s.searchOpen ? { searchOpen: false } : layerOpen ? s : { searchOpen: true },
+  )
+}
+
+/** Switches the sidebar body between the project list and the Activity view. */
+export function setSidebarView(sidebarView: SidebarView): void {
+  useViewStore.setState({ sidebarView })
+}
+
+/** Toggles the sidebar body between the Activity view and the project list. */
+export function toggleSidebarActivity(): void {
+  useViewStore.setState((s) => ({
+    sidebarView: s.sidebarView === 'activity' ? 'projects' : 'activity',
+  }))
+}
+
+/** The panes with `panel` set to `pane`, or closed when null; the last changed comes last. */
+function withPane(
+  panes: Record<string, SidePane>,
+  panel: string,
+  pane: SidePane | null,
+): Record<string, SidePane> {
+  const next = { ...panes }
+  delete next[panel]
+  if (pane) next[panel] = pane
+  return next
+}
+
+/** The panel's one-per-session tabs with `tab` among them. */
+function withTab(
+  tabs: Record<string, SingleTab[]>,
+  panel: string,
+  pane: SidePane,
+): Record<string, SingleTab[]> {
+  if (!isSingleTab(pane) || tabs[panel]?.includes(pane)) return tabs
+  return { ...tabs, [panel]: [...(tabs[panel] ?? []), pane] }
+}
+
+/** The state with the panel closed, remembering what it showed for its button. */
+function closedPanel(
+  s: ViewStore,
+  panel: string,
+): Pick<ViewStore, 'sidePane' | 'sideLast' | 'sidePaneMaximized'> {
+  const shown = s.sidePane[panel]
+  return {
+    sidePane: withPane(s.sidePane, panel, null),
+    sideLast: shown ? withPane(s.sideLast, panel, shown) : s.sideLast,
+    sidePaneMaximized: false,
+  }
+}
+
+/**
+ * State update when a panel's last open tab closes: collapses the panel when
+ * `appearance.closeSidePanelWithLastTab` is on, otherwise falls back to `'surfaces'`.
+ */
+function emptySidePanelState(
+  s: ViewStore,
+  panel: string,
+): Pick<ViewStore, 'sidePane' | 'sideLast' | 'sidePaneMaximized'> {
+  if (useSettingsStore.getState().settings.appearance.closeSidePanelWithLastTab) {
+    return {
+      sidePane: withPane(s.sidePane, panel, null),
+      sideLast: withPane(s.sideLast, panel, null),
+      sidePaneMaximized: shownPanel(s) === panel ? false : s.sidePaneMaximized,
+    }
+  }
+  return {
+    sidePane: withPane(s.sidePane, panel, 'surfaces'),
+    sideLast: s.sideLast,
+    sidePaneMaximized: s.sidePaneMaximized,
+  }
+}
+
+/**
+ * Handles a side panel whose last tab closed: collapses the panel when
+ * `appearance.closeSidePanelWithLastTab` is enabled, or shows `'surfaces'` otherwise.
+ * Leaves a panel that is already closed untouched.
+ */
+export function leaveEmptySidePanel(panel: string): void {
+  useViewStore.setState((s) => (s.sidePane[panel] ? emptySidePanelState(s, panel) : s))
+}
+
+/** Records a manual user board open/close transition (and draft override when applicable). */
+function boardManualChange(
+  s: Pick<ViewStore, 'boardDraftChoice'>,
+  panel: string,
+  open: boolean,
+): Pick<ViewStore, 'boardLastOpen'> & Partial<Pick<ViewStore, 'boardDraftChoice'>> {
+  return {
+    boardLastOpen: open,
+    ...(isNewSessionPanel(panel)
+      ? { boardDraftChoice: { ...s.boardDraftChoice, [panel]: open } }
+      : {}),
+  }
+}
+
+/**
+ * Shows a kind in a session's side panel, a one-per-session kind joining the row as its tab, or
+ * closes the panel when it already shows that kind. The row and its tabs stay when it closes.
+ */
+export function toggleSidePane(panel: string, pane: SidePane, open?: boolean): void {
+  useViewStore.setState((s) => {
+    const shown = s.sidePane[panel] === pane
+    const next = open ?? !shown
+    const dockedBoard = pane === 'board' && !isBoardFloatingNow(s, panel)
+    if (next === shown) {
+      if (dockedBoard && isNewSessionPanel(panel) && s.boardDraftChoice[panel] !== next) {
+        return { boardDraftChoice: { ...s.boardDraftChoice, [panel]: next } }
+      }
+      return s
+    }
+    const boardPatch = dockedBoard ? boardManualChange(s, panel, next) : {}
+    if (shown) return { ...closedPanel(s, panel), ...boardPatch }
+    return {
+      sidePane: withPane(s.sidePane, panel, pane),
+      sideTabs: withTab(s.sideTabs, panel, pane),
+      // Changing tabs keeps a maximized panel as it is; opening it starts beside the thread.
+      sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
+      ...boardPatch,
+    }
+  })
+}
+
+/** Folds a session's side panel away; its button opens it again on what it showed. */
+export function closeSidePanel(panel: string): void {
+  useViewStore.setState((s) => {
+    if (!s.sidePane[panel]) return s
+    const closingBoard = s.sidePane[panel] === 'board' && !isBoardFloatingNow(s, panel)
+    return {
+      ...closedPanel(s, panel),
+      ...(closingBoard ? boardManualChange(s, panel, false) : {}),
+    }
+  })
+}
+
+/** Adds a one-per-session tab to a panel's row without showing it. */
+export function addSideTab(panel: string, tab: SingleTab): void {
+  useViewStore.setState((s) => {
+    const sideTabs = withTab(s.sideTabs, panel, tab)
+    return sideTabs === s.sideTabs ? s : { sideTabs }
+  })
+}
+
+/**
+ * Opens or focuses a one-per-session tab. When opened from inside the panel for the first time,
+ * places it directly after the currently selected tab so related views stay grouped.
+ */
+export function openSingleTab(
+  panel: string,
+  tab: SingleTab,
+  { fromPanel = false }: { fromPanel?: boolean } = {},
+): void {
+  useViewStore.setState((s) => {
+    const alreadyOpen = !!s.sideTabs[panel]?.includes(tab)
+    const key = `${tab}:`
+    const order = s.sideOrder[panel] ?? []
+    const after = !alreadyOpen && fromPanel ? order.indexOf(selectedKeys.get(panel) ?? '') : -1
+    const dockedBoard = tab === 'board' && !isBoardFloatingNow(s, panel)
+    return {
+      sidePane: withPane(s.sidePane, panel, tab),
+      sideTabs: withTab(s.sideTabs, panel, tab),
+      sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
+      ...(dockedBoard ? boardManualChange(s, panel, true) : {}),
+      ...(after >= 0 &&
+        !order.includes(key) && {
+          sideOrder: { ...s.sideOrder, [panel]: order.toSpliced(after + 1, 0, key) },
+        }),
+    }
+  })
+}
+
+/** Takes a one-per-session tab off a panel's row; what it showed stays as it is. */
+export function removeSideTab(panel: string, tab: SingleTab): void {
+  useViewStore.setState((s) => {
+    const tabs = s.sideTabs[panel]
+    if (!tabs?.includes(tab)) return s
+    const sideTabs = { ...s.sideTabs }
+    const kept = tabs.filter((other) => other !== tab)
+    if (kept.length > 0) sideTabs[panel] = kept
+    else delete sideTabs[panel]
+    const closingBoard = tab === 'board' && !isBoardFloatingNow(s, panel)
+    return {
+      sideTabs,
+      ...(closingBoard ? boardManualChange(s, panel, false) : {}),
+    }
+  })
+}
+
+/** Selects a session's board tab or toggles its floating board rail when floating is active. */
+export function toggleBoard(sessionId: string, open?: boolean): void {
+  if (isBoardFloatingNow(useViewStore.getState(), sessionId)) {
+    useViewStore.setState((s) => {
+      const currentlyOpen = s.floatingBoardOpen[sessionId] === true
+      const next = open ?? !currentlyOpen
+      if (next === currentlyOpen) {
+        if (isNewSessionPanel(sessionId) && s.boardDraftChoice[sessionId] !== next) {
+          return { boardDraftChoice: { ...s.boardDraftChoice, [sessionId]: next } }
+        }
+        return s
+      }
+      return {
+        floatingBoardOpen: withFloatingBoardOpen(s.floatingBoardOpen, sessionId, next),
+        ...boardManualChange(s, sessionId, next),
+      }
+    })
+    return
+  }
+  toggleSidePane(sessionId, 'board', open)
+}
+
+/** Selects a session's side chat tab, or closes the panel when it shows the side chat. */
+export function toggleSideChat(sessionId: string, open?: boolean): void {
+  toggleSidePane(sessionId, 'sideChat', open)
+}
+
+/** Shows the pane in the side panel in view, when the pane in focus works in `projectPath`. */
+export function showSidePane(projectPath: string, pane: SidePane): void {
+  const view = focusedPane(useViewStore.getState().layout).view
+  const panel = panelOf(view)
+  if (panel && view.projectPath === projectPath) toggleSidePane(panel, pane, true)
+}
+
+/** A canvas page the artifact pane brings into view once it has laid it out. */
+export interface ArtifactPageRequest {
+  artifactId: string
+  /** A canvas page's id; empty for a deck's slide. */
+  pageId: string
+  /** A deck's slide, from 1. */
+  slide?: number
+  /** Tells a repeated request for the same page from one already handled. */
+  seq: number
+}
+
+let pageRequests = 0
+
+// Per panel, the key of the tab its row shows as selected, which a tab opened from a list in the
+// panel goes after. The row says, since a terminal, page or device is chosen in its own store.
+const selectedKeys = new Map<string, string>()
+
+/** The row's word on which of its tabs is selected. */
+export function noteSelectedTab(panel: string, key: string | null): void {
+  if (key) selectedKeys.set(panel, key)
+  else selectedKeys.delete(panel)
+}
+
+export interface OpenDocOptions {
+  /** In the preview tab, which the next such open replaces; an open tab stays as it is. */
+  preview?: boolean
+  /** Opened from a list in the panel, so it goes right after the selected tab instead of last. */
+  fromPanel?: boolean
+}
+
+function withDocs(
+  all: Record<string, DocTab[]>,
+  panel: string,
+  docs: DocTab[],
+): Record<string, DocTab[]> {
+  const next = { ...all }
+  delete next[panel]
+  if (docs.length > 0) next[panel] = docs
+  return next
+}
+
+/**
+ * Shows a file, a diff or an artifact in a tab of the panel's row: its own when it has one, the
+ * preview tab's place for a preview, else a new tab. Returns the preview tab it replaced.
+ */
+export function openDoc(
+  panel: string,
+  target: DocTarget,
+  { preview = false, fromPanel = false }: OpenDocOptions = {},
+): DocTab | null {
+  const key = docKey(target)
+  let replaced: DocTab | null = null
+  useViewStore.setState((s) => {
+    const docs = s.sideDocs[panel] ?? []
+    const order = s.sideOrder[panel] ?? []
+    const shown = {
+      sidePane: withPane(s.sidePane, panel, target.kind),
+      sideDoc: { ...s.sideDoc, [panel]: key },
+      // Changing tabs keeps a maximized panel as it is; opening it starts beside the thread.
+      sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
+    }
+    const open = docs.find((tab) => docKey(tab) === key)
+    if (open) {
+      if (!open.preview || preview) return shown
+      const kept = docs.map((tab) => (tab === open ? { ...tab, preview: false } : tab))
+      return { ...shown, sideDocs: withDocs(s.sideDocs, panel, kept) }
+    }
+    const added: DocTab = { ...target, preview }
+    const at = preview ? docs.findIndex((tab) => tab.preview) : -1
+    if (at >= 0) {
+      replaced = docs[at]!
+      const from = docKey(replaced)
+      return {
+        ...shown,
+        sideDocs: withDocs(s.sideDocs, panel, docs.with(at, added)),
+        sideOrder: {
+          ...s.sideOrder,
+          [panel]: order.map((other) => (other === from ? key : other)),
+        },
+      }
+    }
+    const after = fromPanel ? order.indexOf(selectedKeys.get(panel) ?? '') : -1
+    return {
+      ...shown,
+      sideDocs: withDocs(s.sideDocs, panel, [...docs, added]),
+      // A key the row does not have yet goes last by itself.
+      ...(after >= 0 && {
+        sideOrder: { ...s.sideOrder, [panel]: order.toSpliced(after + 1, 0, key) },
+      }),
+    }
+  })
+  return replaced
+}
+
+/** Shows one of the panel's file, diff or artifact tabs. */
+export function selectDoc(panel: string, key: string): void {
+  useViewStore.setState((s) => {
+    const tab = s.sideDocs[panel]?.find((other) => docKey(other) === key)
+    if (!tab || (s.sidePane[panel] === tab.kind && s.sideDoc[panel] === key)) return s
+    return {
+      sidePane: withPane(s.sidePane, panel, tab.kind),
+      sideDoc: { ...s.sideDoc, [panel]: key },
+      sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
+    }
+  })
+}
+
+/** Changes the panel's file, diff and artifact tabs, such as a file's path once it moved. */
+export function changeDocs(panel: string, change: (tab: DocTab) => DocTab): void {
+  useViewStore.setState((s) => {
+    const docs = s.sideDocs[panel]
+    if (!docs) return s
+    const next = docs.map(change)
+    if (next.every((tab, index) => tab === docs[index])) return s
+    const renamed = new Map(docs.map((tab, index) => [docKey(tab), docKey(next[index]!)]))
+    const shown = s.sideDoc[panel]
+    const activeFile = s.sideFile[panel]
+    return {
+      sideDocs: withDocs(s.sideDocs, panel, next),
+      ...(s.sideOrder[panel] && {
+        sideOrder: {
+          ...s.sideOrder,
+          [panel]: s.sideOrder[panel].map((key) => renamed.get(key) ?? key),
+        },
+      }),
+      ...(shown && { sideDoc: { ...s.sideDoc, [panel]: renamed.get(shown) ?? shown } }),
+      ...(activeFile && {
+        sideFile: { ...s.sideFile, [panel]: renamed.get(activeFile) ?? activeFile },
+      }),
+    }
+  })
+}
+
+/** Makes the preview tab a regular one, which the next single click leaves alone. */
+export function keepDoc(panel: string, key: string): void {
+  changeDocs(panel, (tab) =>
+    tab.preview && docKey(tab) === key ? { ...tab, preview: false } : tab,
+  )
+}
+
+/**
+ * Opens a file tab inside the panel's unified Files workspace without adding a file tab to the
+ * top-level surface bar. Replaces the Files preview slot when `preview` is set.
+ */
+export function openFileTab(
+  panel: string,
+  target: Extract<DocTarget, { kind: 'file' }>,
+  { preview = false }: Pick<OpenDocOptions, 'preview'> = {},
+): FileDocTab | null {
+  const key = docKey(target)
+  let replaced: FileDocTab | null = null
+  useViewStore.setState((s) => {
+    const docs = s.sideDocs[panel] ?? []
+    const shown = {
+      sidePane: withPane(s.sidePane, panel, 'files'),
+      sideTabs: withTab(s.sideTabs, panel, 'files'),
+      sideFile: { ...s.sideFile, [panel]: key },
+      sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
+    }
+    const open = docs.find((tab): tab is FileDocTab => tab.kind === 'file' && docKey(tab) === key)
+    if (open) {
+      if (!open.preview || preview) return shown
+      const kept = docs.map((tab) => (tab === open ? { ...tab, preview: false } : tab))
+      return { ...shown, sideDocs: withDocs(s.sideDocs, panel, kept) }
+    }
+    const added: FileDocTab = { ...target, preview }
+    const at = preview ? docs.findIndex((tab) => tab.kind === 'file' && tab.preview) : -1
+    if (at >= 0) {
+      replaced = docs[at] as FileDocTab
+      return {
+        ...shown,
+        sideDocs: withDocs(s.sideDocs, panel, docs.with(at, added)),
+      }
+    }
+    return {
+      ...shown,
+      sideDocs: withDocs(s.sideDocs, panel, [...docs, added]),
+    }
+  })
+  return replaced
+}
+
+/** Activates an open file tab inside the panel's Files workspace. */
+export function selectFileTab(panel: string, key: string): void {
+  useViewStore.setState((s) => {
+    const exists = s.sideDocs[panel]?.some((tab) => tab.kind === 'file' && docKey(tab) === key)
+    if (!exists) return s
+    return {
+      sidePane: withPane(s.sidePane, panel, 'files'),
+      sideTabs: withTab(s.sideTabs, panel, 'files'),
+      sideFile: { ...s.sideFile, [panel]: key },
+      sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
+    }
+  })
+}
+
+/** Moves an open file tab to index `to` among the panel's file tabs. */
+export function moveFileTab(panel: string, key: string, to: number): void {
+  useViewStore.setState((s) => {
+    const docs = s.sideDocs[panel]
+    if (!docs) return s
+    const files = docs.filter((tab): tab is FileDocTab => tab.kind === 'file')
+    const others = docs.filter((tab) => tab.kind !== 'file')
+    const from = files.findIndex((tab) => docKey(tab) === key)
+    if (from < 0) return s
+    const next = [...files]
+    const [moved] = next.splice(from, 1)
+    next.splice(Math.min(Math.max(to, 0), next.length), 0, moved!)
+    return { sideDocs: withDocs(s.sideDocs, panel, [...others, ...next]) }
+  })
+}
+
+/**
+ * Closes a file tab inside the panel's Files workspace, selecting the nearest remaining file tab
+ * and keeping the Files workspace open even when no files remain.
+ */
+export function closeFileTabInView(panel: string, key: string): FileDocTab | null {
+  let closed: FileDocTab | null = null
+  useViewStore.setState((s) => {
+    const docs = s.sideDocs[panel]
+    const files = docs?.filter((tab): tab is FileDocTab => tab.kind === 'file') ?? []
+    const index = files.findIndex((tab) => docKey(tab) === key)
+    if (!docs || index < 0) return s
+    closed = files[index]!
+    const leftDocs = docs.filter((tab) => tab !== closed)
+    const leftFiles = files.filter((tab) => tab !== closed)
+    const sideDocs = withDocs(s.sideDocs, panel, leftDocs)
+    if (s.sideFile[panel] !== key && s.sideFile[panel] !== undefined) return { sideDocs }
+    const nextFile = leftFiles[index] ?? leftFiles[index - 1]
+    const sideFile = { ...s.sideFile }
+    if (nextFile) sideFile[panel] = docKey(nextFile)
+    else delete sideFile[panel]
+    return { sideDocs, sideFile }
+  })
+  return closed
+}
+
+/**
+ * Takes a file, diff or artifact tab off the panel's row. A panel that still shows it shows the
+ * tab after it in the row, else the one before, else the side panel's list.
+ */
+export function closeDoc(panel: string, key: string): void {
+  useViewStore.setState((s) => {
+    const docs = s.sideDocs[panel]
+    const tab = docs?.find((other) => docKey(other) === key)
+    if (!docs || !tab) return s
+    const left = docs.filter((other) => other !== tab)
+    const sideDocs = withDocs(s.sideDocs, panel, left)
+    if (s.sideDoc[panel] !== key) return { sideDocs }
+    const sideDoc = { ...s.sideDoc }
+    delete sideDoc[panel]
+    if (s.sidePane[panel] !== tab.kind) {
+      const sideLast = { ...s.sideLast }
+      if (sideLast[panel] === tab.kind) delete sideLast[panel]
+      return { sideDocs, sideDoc, sideLast }
+    }
+    // The order may still name tabs closed a moment ago; those are no neighbour.
+    const open = new Set(docs.map(docKey))
+    const order = (s.sideOrder[panel] ?? []).filter(
+      (other) =>
+        other === key ||
+        !isDocKind(other.slice(0, other.indexOf(':')) as SidePane) ||
+        open.has(other),
+    )
+    const index = order.indexOf(key)
+    const fallback =
+      (left[0] ? docKey(left[0]) : undefined) ??
+      (s.sideTabs[panel]?.[0] ? `${s.sideTabs[panel][0]}:` : undefined)
+    const next = (index < 0 ? undefined : (order[index + 1] ?? order[index - 1])) ?? fallback
+    if (!next) return { sideDocs, sideDoc, ...emptySidePanelState(s, panel) }
+    const pane = next.slice(0, next.indexOf(':')) as SidePane
+    if (isDocKind(pane)) sideDoc[panel] = next
+    return { sideDocs, sideDoc, sidePane: withPane(s.sidePane, panel, pane) }
+  })
+}
+
+/** A plugin pane's id in the tab row: one tab per plugin and view. */
+export function pluginPaneId(pluginId: string, viewId: string): string {
+  return `${pluginId}/${viewId}`
+}
+
+/**
+ * Shows a pane of a plugin in a tab of the panel's row: its own when it has one, else a new tab.
+ * Opened with other `params` than the tab holds, the tab starts over with them.
+ */
+export function openPluginPane(
+  panel: string,
+  pane: { pluginId: string; viewId: string; params?: PluginViewParams },
+  options?: Pick<OpenDocOptions, 'fromPanel'>,
+): void {
+  const id = pluginPaneId(pane.pluginId, pane.viewId)
+  const params = pane.params && Object.keys(pane.params).length > 0 ? pane.params : undefined
+  openDoc(
+    panel,
+    {
+      kind: 'plugin',
+      id,
+      pluginId: pane.pluginId,
+      viewId: pane.viewId,
+      ...(params && { params }),
+    },
+    { ...options, preview: false },
+  )
+  changeDocs(panel, (tab) => {
+    if (tab.kind !== 'plugin' || tab.id !== id) return tab
+    if (JSON.stringify(tab.params ?? null) === JSON.stringify(params ?? null)) return tab
+    return {
+      kind: 'plugin',
+      id,
+      pluginId: tab.pluginId,
+      viewId: tab.viewId,
+      preview: false,
+      ...(params && { params }),
+    }
+  })
+}
+
+/** Shows the artifact in a tab of a session's side panel. */
+export function openArtifactTab(panel: string, id: string, options?: OpenDocOptions): void {
+  openDoc(panel, { kind: 'artifact', id }, options)
+}
+
+/** Shows a canvas artifact beside a session's thread with one of its pages in view. */
+export function showArtifactPage(
+  panel: string,
+  id: string,
+  pageId: string,
+  options: OpenDocOptions = { preview: true },
+): void {
+  openArtifactTab(panel, id, options)
+  useViewStore.setState((s) => ({
+    sideArtifactPage: {
+      ...s.sideArtifactPage,
+      [panel]: { artifactId: id, pageId, seq: ++pageRequests },
+    },
+  }))
+}
+
+/** The pane showed the page it was asked for. */
+export function artifactPageShown(panel: string, seq: number): void {
+  useViewStore.setState((s) => {
+    if (s.sideArtifactPage[panel]?.seq !== seq) return s
+    const sideArtifactPage = { ...s.sideArtifactPage }
+    delete sideArtifactPage[panel]
+    return { sideArtifactPage }
+  })
+}
+
+/** The session, with the artifact beside its thread. */
+export function openSessionWithArtifact(sessionId: string, projectPath: string, id: string): void {
+  openSession(sessionId, projectPath)
+  openArtifactTab(sessionId, id)
+}
+
+function isPhoneViewport(): boolean {
+  return isPhoneWindow()
+}
+
+/** Whether the bottom terminal dock is open for `panel`. */
+export function isBottomTerminalOpen(
+  state: Pick<ViewStore, 'terminalPlacement' | 'bottomTerminalOpen'>,
+  panel: string | null,
+): boolean {
+  return state.terminalPlacement === 'bottom' && !!panel && state.bottomTerminalOpen[panel] === true
+}
+
+/** Sets whether `panel` has its bottom terminal dock open; the most recently changed comes last. */
+function withBottomOpen(
+  openMap: Record<string, true>,
+  panel: string,
+  open: boolean,
+): Record<string, true> {
+  const next = { ...openMap }
+  delete next[panel]
+  if (open) next[panel] = true
+  return next
+}
+
+/** Collapses the bottom terminal dock for `panel` without closing any running PTYs. */
+export function closeBottomTerminal(panel: string): void {
+  useViewStore.setState((s) =>
+    s.bottomTerminalOpen[panel]
+      ? { bottomTerminalOpen: withBottomOpen(s.bottomTerminalOpen, panel, false) }
+      : s,
+  )
+}
+
+/** Moves any active `kind` tab out of `sidePane`/`sideLast` onto a fallback tab and reports those panels. */
+function undockSidePaneKind(
+  s: ViewStore,
+  kind: 'terminal' | 'board',
+  options?: { fallbackPane?: (panel: string) => SidePanelFallback },
+): {
+  sidePane: Record<string, SidePane>
+  sideLast: Record<string, SidePane>
+  sideDoc: Record<string, string>
+  sidePaneMaximized: boolean
+  undockedPanels: string[]
+} {
+  const focused = shownPanel(s)
+  let sidePane = { ...s.sidePane }
+  let sideLast = { ...s.sideLast }
+  const sideDoc = { ...s.sideDoc }
+  let sidePaneMaximized = s.sidePaneMaximized
+  const undockedPanels: string[] = []
+
+  for (const [panel, pane] of Object.entries(s.sidePane)) {
+    if (pane !== kind) continue
+    undockedPanels.push(panel)
+    const fallback = options?.fallbackPane
+      ? options.fallbackPane(panel)
+      : defaultFallbackExcluding(s, panel, kind)
+    if (!fallback) {
+      sidePane = withPane(sidePane, panel, null)
+      if (sideLast[panel] === kind) sideLast = withPane(sideLast, panel, null)
+    } else if (typeof fallback === 'object') {
+      const fallbackKind = fallback.docKey.slice(0, fallback.docKey.indexOf(':')) as SidePane
+      sidePane = withPane(sidePane, panel, fallbackKind)
+      sideDoc[panel] = fallback.docKey
+    } else {
+      sidePane = withPane(sidePane, panel, fallback)
+    }
+    if (focused === panel) sidePaneMaximized = false
+  }
+
+  for (const [panel, last] of Object.entries(sideLast)) {
+    if (last === kind) sideLast = withPane(sideLast, panel, null)
+  }
+
+  return { sidePane, sideLast, sideDoc, sidePaneMaximized, undockedPanels }
+}
+
+/**
+ * Switches terminal placement between `'side'` and `'bottom'` and remembers the user's choice.
+ * Moving to `'bottom'` opens the bottom dock while keeping any non-terminal tabs open in the side
+ * panel (or closing the side panel gracefully when terminal was the only open tab). Moving back to
+ * `'side'` re-docks open bottom terminals into the side panel and clears the bottom dock.
+ */
+export function setTerminalPlacement(
+  placement: TerminalPlacement,
+  options?: {
+    panel?: string | null
+    fallbackPane?: (panel: string) => SidePanelFallback
+  },
+): void {
+  useViewStore.setState((s) => {
+    const activePanel = options?.panel ?? null
+    if (s.terminalPlacement === placement) {
+      if (placement === 'bottom' && activePanel && !s.bottomTerminalOpen[activePanel]) {
+        return { bottomTerminalOpen: withBottomOpen(s.bottomTerminalOpen, activePanel, true) }
+      }
+      return s
+    }
+
+    const focused = shownPanel(s)
+
+    if (placement === 'bottom') {
+      const undocked = undockSidePaneKind(s, 'terminal', options)
+      let bottomTerminalOpen = { ...s.bottomTerminalOpen }
+      let { sidePaneMaximized } = undocked
+      for (const panel of undocked.undockedPanels) {
+        bottomTerminalOpen = withBottomOpen(bottomTerminalOpen, panel, true)
+      }
+      if (activePanel) {
+        bottomTerminalOpen = withBottomOpen(bottomTerminalOpen, activePanel, true)
+        if (focused === activePanel) sidePaneMaximized = false
+      }
+
+      return {
+        terminalPlacement: 'bottom',
+        sidePane: undocked.sidePane,
+        sideLast: undocked.sideLast,
+        sideDoc: undocked.sideDoc,
+        bottomTerminalOpen,
+        sidePaneMaximized,
+      }
+    }
+
+    // Moving back to 'side': re-dock any open bottom terminals into the side panel.
+    let sidePane = { ...s.sidePane }
+    let sidePaneMaximized = s.sidePaneMaximized
+    const panelsToDock = new Set(Object.keys(s.bottomTerminalOpen))
+    if (activePanel && s.bottomTerminalOpen[activePanel]) panelsToDock.add(activePanel)
+
+    for (const panel of panelsToDock) {
+      const hadSidePane = !!sidePane[panel]
+      sidePane = withPane(sidePane, panel, 'terminal')
+      if (focused === panel && !hadSidePane) sidePaneMaximized = false
+    }
+
+    return {
+      terminalPlacement: 'side',
+      sidePane,
+      bottomTerminalOpen: {},
+      sidePaneMaximized,
+    }
+  })
+}
+
+/** Minimum session stage width (px) required to place floating board cards beside the thread rather than overlaying it. */
+export const MIN_FLOATING_BOARD_STAGE_PX = 720
+
+/** Minimum viewport width (px) at which newly created sessions may auto-open the right-hand board. */
+export const WIDE_BOARD_WINDOW_PX = 1100
+
+/** Media query matching wide desktop viewports eligible for auto-opening the session board. */
+export const WIDE_BOARD_WINDOW = `(min-width: ${WIDE_BOARD_WINDOW_PX}px)`
+
+/**
+ * Whether the current viewport is wide enough (`>= 1100 px`, non-phone) for newly created sessions
+ * to auto-open the right-hand board without crowding the conversation.
+ */
+export function isWideBoardViewport(phone = isPhoneViewport()): boolean {
+  if (phone || typeof window === 'undefined') return false
+  if (
+    typeof window.innerWidth === 'number' &&
+    Number.isFinite(window.innerWidth) &&
+    window.innerWidth > 0
+  ) {
+    return window.innerWidth >= WIDE_BOARD_WINDOW_PX
+  }
+  return typeof window.matchMedia === 'function'
+    ? window.matchMedia(WIDE_BOARD_WINDOW).matches
+    : false
+}
+
+/**
+ * Resolves whether a newly created session should open the right-hand board by default under the
+ * configured `newSessionBoardMode`, enforcing wide-viewport (`>= 1100 px`) and non-phone protection.
+ */
+export function shouldAutoOpenNewSessionBoard(
+  state: Pick<ViewStore, 'newSessionBoardMode' | 'boardLastOpen'>,
+  options?: { wide?: boolean; phone?: boolean },
+): boolean {
+  if (state.newSessionBoardMode === 'off') return false
+  const phone = options?.phone ?? isPhoneViewport()
+  if (phone) return false
+  const wide = options?.wide ?? isWideBoardViewport(phone)
+  if (!wide) return false
+  if (state.newSessionBoardMode === 'wide') return true
+  return state.boardLastOpen === true
+}
+
+/** Updates the setting controlling whether newly created sessions open the right-hand board. */
+export function setNewSessionBoardMode(mode: NewSessionBoardMode): void {
+  const normalized = readNewSessionBoardMode(mode)
+  useViewStore.setState((s) =>
+    s.newSessionBoardMode === normalized ? s : { newSessionBoardMode: normalized },
+  )
+}
+
+function withNewSessionBoardDefault(
+  s: Pick<
+    ViewStore,
+    'boardPlacement' | 'newSessionBoardMode' | 'boardLastOpen' | 'floatingBoardOpen'
+  >,
+  sessionId: string,
+  base: {
+    sidePane: Record<string, SidePane>
+    sideTabs: Record<string, SingleTab[]>
+    floatingBoardOpen: Record<string, true>
+    sidePaneMaximized: boolean
+    focusedPanel: string | null
+  },
+  explicitDraftChoice: boolean | undefined,
+  options?: { wide?: boolean; phone?: boolean },
+): Partial<ViewStore> {
+  if (explicitDraftChoice !== undefined) return {}
+  const phone = options?.phone ?? isPhoneViewport()
+  if (!shouldAutoOpenNewSessionBoard(s, { wide: options?.wide, phone })) return {}
+  if (isBoardFloatingNow(s, sessionId, phone)) {
+    if (base.floatingBoardOpen[sessionId] === true) return {}
+    return {
+      floatingBoardOpen: withFloatingBoardOpen(base.floatingBoardOpen, sessionId, true),
+    }
+  }
+  // Docked ('side') mode: open board tab only when the panel is not already showing another side tab.
+  if (base.sidePane[sessionId]) return {}
+  return {
+    sidePane: withPane(base.sidePane, sessionId, 'board'),
+    sideTabs: withTab(base.sideTabs, sessionId, 'board'),
+    ...(base.focusedPanel === sessionId ? { sidePaneMaximized: false } : {}),
+  }
+}
+
+/** Applies the configured new-session board default to a freshly created session. */
+export function applyNewSessionBoardDefault(
+  sessionId: string,
+  options?: { wide?: boolean; phone?: boolean },
+): void {
+  useViewStore.setState((s) => {
+    const patch = withNewSessionBoardDefault(
+      s,
+      sessionId,
+      {
+        sidePane: s.sidePane,
+        sideTabs: s.sideTabs,
+        floatingBoardOpen: s.floatingBoardOpen,
+        sidePaneMaximized: s.sidePaneMaximized,
+        focusedPanel: shownPanel(s),
+      },
+      undefined,
+      options,
+    )
+    return Object.keys(patch).length > 0 ? patch : s
+  })
+}
+
+/**
+ * Whether `panel` currently uses floating board layout (`boardPlacement === 'floating'` and non-phone
+ * viewport). Narrow desktop stages remain floating as a cropped overlay instead of falling back to `'side'`.
+ */
+export function isBoardFloatingNow(
+  state: Pick<ViewStore, 'boardPlacement'>,
+  _panel?: string | null,
+  phone = isPhoneViewport(),
+): boolean {
+  return state.boardPlacement === 'floating' && !phone
+}
+
+/** Sets whether `panel` has its floating board rail open; the most recently changed comes last. */
+function withFloatingBoardOpen(
+  openMap: Record<string, true>,
+  panel: string,
+  open: boolean,
+): Record<string, true> {
+  const next = { ...openMap }
+  delete next[panel]
+  if (open) next[panel] = true
+  return next
+}
+
+/** Whether the floating board rail is currently open for `panel`. */
+export function isFloatingBoardOpen(
+  state: Pick<ViewStore, 'boardPlacement' | 'floatingBoardOpen'>,
+  panel: string | null | undefined,
+  phone = isPhoneViewport(),
+): boolean {
+  return (
+    isBoardFloatingNow(state, panel, phone) && !!panel && state.floatingBoardOpen[panel] === true
+  )
+}
+
+/**
+ * Whether `panel`'s floating board is currently overlaying the conversation history because the
+ * stage is narrower than `MIN_FLOATING_BOARD_STAGE_PX`.
+ */
+export function isBoardOverlayNow(
+  state: Pick<ViewStore, 'boardPlacement' | 'narrowBoardPanels'>,
+  panel: string | null | undefined,
+  phone = isPhoneViewport(),
+): boolean {
+  return (
+    isBoardFloatingNow(state, panel, phone) && !!panel && state.narrowBoardPanels[panel] === true
+  )
+}
+
+/** Records whether `panel`'s session stage is narrower than `MIN_FLOATING_BOARD_STAGE_PX`. */
+export function setPanelBoardNarrow(panel: string, narrow: boolean): void {
+  useViewStore.setState((s) => {
+    const wasNarrow = s.narrowBoardPanels[panel] === true
+    if (narrow === wasNarrow) return s
+    const narrowBoardPanels = { ...s.narrowBoardPanels }
+    if (narrow) narrowBoardPanels[panel] = true
+    else delete narrowBoardPanels[panel]
+    return { narrowBoardPanels }
+  })
+}
+
+/**
+ * Switches board placement between `'floating'` (independent cards beside the thread) and `'side'`
+ * (docked as a tab in the side panel), preserving per-panel open state and non-board tabs.
+ */
+export function setBoardPlacement(
+  placement: BoardPlacement,
+  options?: {
+    panel?: string | null
+    fallbackPane?: (panel: string) => SidePanelFallback
+  },
+): void {
+  useViewStore.setState((s) => {
+    if (s.boardPlacement === placement) return s
+
+    if (placement === 'floating') {
+      const undocked = undockSidePaneKind(s, 'board', options)
+      let floatingBoardOpen: Record<string, true> = {}
+      for (const panel of undocked.undockedPanels) {
+        floatingBoardOpen = withFloatingBoardOpen(floatingBoardOpen, panel, true)
+      }
+      return {
+        boardPlacement: 'floating',
+        sidePane: undocked.sidePane,
+        sideLast: undocked.sideLast,
+        sideDoc: undocked.sideDoc,
+        floatingBoardOpen,
+        sidePaneMaximized: undocked.sidePaneMaximized,
+      }
+    }
+
+    const focused = shownPanel(s)
+    let sidePane = { ...s.sidePane }
+    let sideTabs = { ...s.sideTabs }
+    let sidePaneMaximized = s.sidePaneMaximized
+    for (const [panel, open] of Object.entries(s.floatingBoardOpen)) {
+      if (open !== true || sidePane[panel]) continue
+      sidePane = withPane(sidePane, panel, 'board')
+      sideTabs = withTab(sideTabs, panel, 'board')
+      if (focused === panel) sidePaneMaximized = false
+    }
+
+    return {
+      boardPlacement: 'side',
+      sidePane,
+      sideTabs,
+      floatingBoardOpen: {},
+      sidePaneMaximized,
+    }
+  })
+}
+
+export function toggleTerminal(panel: string, open?: boolean): void {
+  const { terminalPlacement } = useViewStore.getState()
+  if (terminalPlacement === 'bottom' && !isPhoneViewport()) {
+    useViewStore.setState((s) => {
+      const shown = s.bottomTerminalOpen[panel] === true
+      const next = open ?? !shown
+      if (next === shown) return s
+      return {
+        bottomTerminalOpen: withBottomOpen(s.bottomTerminalOpen, panel, next),
+        // Unmaximize the side panel if opening the bottom terminal for the focused panel so the
+        // dock is immediately visible.
+        ...(next && s.sidePaneMaximized && shownPanel(s) === panel
+          ? { sidePaneMaximized: false }
+          : {}),
+      }
+    })
+    return
+  }
+  toggleSidePane(panel, 'terminal', open)
+}
+
+/** New session alone, which a launch opens with the setting off or nothing to restore. */
+export function resetLayout(projectPath: string | null, agentId: AgentId | null): void {
+  useViewStore.setState((s) => ({
+    ...withLayout(s, createLayout({ kind: 'new', agentId, projectPath, noProject: false }), true),
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+/** Puts a restored layout in the store, as the start of a split shows it. */
+export function restoreLayout(layout: Layout): void {
+  useViewStore.setState((s) => ({
+    ...withLayout(s, layout, true),
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+const HISTORY_LIMIT = 50
+
+/** Whether a view of the history can still show, or went with what it showed. */
+export type CanShow = (view: HistoryView) => boolean
+
+type Direction = 'back' | 'forward'
+
+// Off while a change must not record a step: a step itself, or a view shown in place of another.
+let recording = true
+
+// The views the last Back or Forward showed again, by `viewKey`, until the history records a step.
+let returned = new Set<string>()
+
+/**
+ * Whether the last Back or Forward showed this view again, rather than a change opening it, so it
+ * can return to where the user was in it.
+ */
+export function returnedTo(view: HistoryView): boolean {
+  return returned.has(viewKey(view))
+}
+
+/** A view's identity in the history: what it shows, not how. */
+export function viewKey(view: HistoryView): string {
+  switch (view.kind) {
+    case 'session':
+      return `session:${view.sessionId}`
+    case 'new':
+      return `new:${view.parentId ?? ''}`
+    case 'routine':
+      return `routine:${view.routineId ?? view.example ?? ''}`
+    case 'bot':
+      return `bot:${view.botId}`
+    case 'bot-edit':
+      return `bot-edit:${view.botId ?? view.example ?? 'new'}`
+    case 'artifacts':
+      return view.deleted ? 'artifacts:deleted' : 'artifacts'
+    case 'marketplace': {
+      const host = view.hostId === undefined ? '' : `@${view.hostId ?? ''}`
+      return view.item ? `marketplace${host}:${view.item}` : `marketplace${host}`
+    }
+    case 'artifact':
+      return `artifact:${view.id}`
+    case 'task':
+      return `task:${view.taskId}`
+    case 'workflow-editor':
+      return `workflow-editor:${view.hostId ?? ''}:${view.workflowId ?? 'new'}`
+    default:
+      return view.kind
+  }
+}
+
+function pageOf(main: MainView): Page | null {
+  return main.kind === 'launch' || main.kind === 'session' || main.kind === 'new' ? null : main
+}
+
+const pageKey = (page: Page | null): string | null => (page ? viewKey(page) : null)
+
+/** The page Settings shows, or null while it is closed; before a section is chosen, General. */
+function settingsKey(settings: ViewStore['settings']): string | null {
+  return settings.open ? `${settings.section ?? 'general'}/${settings.item ?? ''}` : null
+}
+
+/** What the window shows now, as the history names it. */
+export function placeOf(s: Pick<ViewStore, 'main' | 'settings'>): HistoryPlace {
+  const { open, section, item } = s.settings
+  return open ? { kind: 'settings', section: section ?? 'general', item } : s.main
+}
+
+/** Shows a view in place of the one it replaces, which stays the same step. */
+function inPlace(change: () => void): void {
+  recording = false
+  try {
+    change()
+  } finally {
+    recording = true
+  }
+}
+
+/**
+ * The step back from `after` to `before`, left at `at`: the page and the views of the panes there
+ * both times that changed, and Settings when its page changed. Null when nothing that shows
+ * changed, as when only the focus moved.
+ */
+function stepBetween(before: ViewStore, after: ViewStore, at: number): Step | null {
+  const page = pageOf(before.main)
+  const panes = allPanes(before.layout).flatMap((pane) => {
+    const now = findPane(after.layout, pane.id)
+    return now && viewKey(now.view) !== viewKey(pane.view) ? [{ id: pane.id, view: pane.view }] : []
+  })
+  const settings = settingsKey(before.settings) !== settingsKey(after.settings)
+  if (!panes.length && !settings && pageKey(page) === pageKey(pageOf(after.main))) return null
+  return {
+    page,
+    panes,
+    focus: before.layout.focus,
+    ...(settings && { settings: before.settings }),
+    place: placeOf(before),
+    at,
+  }
+}
+
+useViewStore.subscribe((state, previous) => {
+  if (!recording) return
+  if (
+    state.main === previous.main &&
+    state.layout === previous.layout &&
+    state.settings === previous.settings
+  ) {
+    return
+  }
+  if (state.main.kind === 'launch' || previous.main.kind === 'launch') return
+  // Under the same Settings page the main area changes unseen, in place of what it showed.
+  const settings = settingsKey(state.settings)
+  if (settings !== null && settings === settingsKey(previous.settings)) return
+  const step = stepBetween(previous, state, Date.now())
+  if (!step) return
+  returned = new Set()
+  useViewStore.setState({
+    history: { back: [...state.history.back, step].slice(-HISTORY_LIMIT), forward: [] },
+  })
+})
+
+/**
+ * What showing a step again changes: each pane it changed gets its view back and the focus, unless
+ * the view shows in another pane by now, which takes the focus instead, or the pane has closed,
+ * when the view goes to the pane in focus. A step that changed no pane gives back the focus.
+ * Settings shows the page it showed then, and closes for a step taken with it closed.
+ */
+function applyStep(s: ViewStore, step: Step): Partial<ViewStore> {
+  let layout = s.layout
+  let focus = findPane(layout, step.focus) ? step.focus : layout.focus
+  for (const { id, view } of step.panes) {
+    // A session shows in one pane at most, and so does New session, whatever its parent.
+    const shown = allPanes(layout).find(
+      (pane) =>
+        pane.id !== id &&
+        (view.kind === 'new' ? pane.view.kind === 'new' : viewKey(pane.view) === viewKey(view)),
+    )
+    if (shown) {
+      focus = shown.id
+      continue
+    }
+    focus = findPane(layout, id) ? id : layout.focus
+    layout = setPaneViewInLayout(layout, focus, view)
+  }
+  layout = focusPaneInLayout(layout, focus)
+  const main = step.page ? { layout, main: step.page } : withLayout(s, layout, true)
+  const settings = step.settings ?? (s.settings.open ? { ...s.settings, open: false } : s.settings)
+  return { ...main, settings }
+}
+
+/** Whether a step can still show: its page and the views of its panes. */
+export function stepShows(step: Step, canShow: CanShow): boolean {
+  return (!step.page || canShow(step.page)) && step.panes.every((pane) => canShow(pane.view))
+}
+
+/**
+ * The changes that show the nearest step of `direction` that can still show and move it to the
+ * other list, inverted, with what showed until then left at `leftAt`; steps that can no longer
+ * show are dropped on the way. Null when the list holds nothing to show or drop.
+ */
+function stepped(
+  s: ViewStore,
+  direction: Direction,
+  canShow: CanShow,
+  leftAt: number,
+): { changes: Partial<ViewStore>; shown: Step | null } | null {
+  const from = [...s.history[direction]]
+  let step = from.pop()
+  while (step && !stepShows(step, canShow)) step = from.pop()
+  const other = s.history[direction === 'back' ? 'forward' : 'back']
+  const history = (rest: Step[], others: Step[]) =>
+    direction === 'back' ? { back: rest, forward: others } : { back: others, forward: rest }
+  if (!step) {
+    return from.length < s.history[direction].length
+      ? { changes: { history: history(from, other) }, shown: null }
+      : null
+  }
+  const changes = applyStep(s, step)
+  const undo = stepBetween(s, { ...s, ...changes }, leftAt) ?? {
+    page: pageOf(s.main),
+    panes: [],
+    focus: s.layout.focus,
+    place: placeOf(s),
+    at: leftAt,
+  }
+  return {
+    changes: { ...changes, history: history(from, [...other, undo].slice(-HISTORY_LIMIT)) },
+    shown: step,
+  }
+}
+
+function move(direction: Direction, canShow: CanShow): void {
+  const s = useViewStore.getState()
+  const result = stepped(s, direction, canShow, Date.now())
+  if (result) showAgain(s, result.changes, result.shown !== null)
+}
+
+/** Applies the changes of Back or Forward; with `shown`, what they show counts as returned to. */
+function showAgain(s: ViewStore, changes: Partial<ViewStore>, shown: boolean): void {
+  if (shown) {
+    const next = { ...s, ...changes }
+    const page = pageOf(next.main)
+    returned = new Set(page ? [viewKey(page)] : allPanes(next.layout).map((p) => viewKey(p.view)))
+  }
+  inPlace(() => useViewStore.setState(changes))
+}
+
+/**
+ * Back to what the window showed before, a page of Settings or what the main area showed. Steps
+ * whose view can no longer show are skipped.
+ */
+export function goBack(canShow: CanShow): void {
+  move('back', canShow)
+}
+
+/** Forward again after going back. */
+export function goForward(canShow: CanShow): void {
+  move('forward', canShow)
+}
+
+/**
+ * Goes back or forward to a step of that list in one change, as a browser's history does: the
+ * places passed on the way move to the other list, each left when it was. False when the step is
+ * no longer in the list or can no longer show.
+ */
+export function goTo(direction: Direction, target: Step, canShow: CanShow): boolean {
+  const before = useViewStore.getState()
+  if (!before.history[direction].includes(target) || !stepShows(target, canShow)) return false
+  let s = before
+  let changes: Partial<ViewStore> = {}
+  let leftAt = Date.now()
+  for (;;) {
+    const result = stepped(s, direction, canShow, leftAt)
+    if (!result) break
+    s = { ...s, ...result.changes }
+    changes = { ...changes, ...result.changes }
+    if (result.shown === target) break
+    if (result.shown) leftAt = result.shown.at
+  }
+  showAgain(before, changes, true)
+  return true
+}
+
+/**
+ * A page's own Back to `view`: a step back when the step before shows that view, so Forward
+ * returns. False otherwise, for the page to open the view itself.
+ */
+export function stepBackTo(view: HistoryView, canShow: CanShow): boolean {
+  const s = useViewStore.getState()
+  const step = s.history.back.at(-1)
+  if (s.settings.open || !step || step.settings?.open || !stepShows(step, canShow)) return false
+  if (viewKey(applyStep(s, step).main ?? s.main) !== viewKey(view)) return false
+  move('back', canShow)
+  return true
+}

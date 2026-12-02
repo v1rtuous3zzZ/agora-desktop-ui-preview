@@ -1,0 +1,54 @@
+import { lazy, Suspense } from 'react'
+import { cn } from '@renderer/lib/utils'
+import { loadedMarkdown, loadMarkdown } from './preload'
+
+const MarkdownImpl = lazy(loadMarkdown)
+const DiffImpl = lazy(() => import('./diff-impl'))
+
+export interface MarkdownProps {
+  markdown: string
+  streaming?: boolean
+  className?: string
+  components?: import('streamdown').Components
+  remarkPlugins?: import('streamdown').StreamdownProps['remarkPlugins']
+}
+
+/** Streamdown, loaded the first time a session shows prose; until then the plain text. */
+export function Markdown(props: MarkdownProps) {
+  const Loaded = loadedMarkdown()
+  // The loaded module's component is a singleton, so its identity never changes between renders.
+  // eslint-disable-next-line react-hooks/static-components
+  if (Loaded) return <Loaded {...props} />
+  return (
+    <Suspense
+      fallback={
+        <div className={cn('markdown whitespace-pre-wrap', props.className)}>{props.markdown}</div>
+      }
+    >
+      <MarkdownImpl {...props} />
+    </Suspense>
+  )
+}
+
+export interface DiffProps {
+  path: string
+  oldText: string | null
+  newText: string
+  /** How long lines behave; defaults to wrapping, as in a session reply. */
+  overflow?: 'wrap' | 'scroll'
+  /** Keeps the diff in a single unified column even inside a wide container. */
+  layout?: 'auto' | 'unified'
+  className?: string
+}
+
+/**
+ * One file's change, highlighted off the main thread: unified, or side by side when that was chosen
+ * and there is room.
+ */
+export function Diff(props: DiffProps) {
+  return (
+    <Suspense fallback={<div className="h-16" />}>
+      <DiffImpl {...props} />
+    </Suspense>
+  )
+}

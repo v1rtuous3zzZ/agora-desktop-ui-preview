@@ -1,0 +1,1 @@
+declare module "virtual:kettu-page-runtime" { const script: string; export default script }
