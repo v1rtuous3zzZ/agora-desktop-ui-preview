@@ -1,0 +1,637 @@
+import type { ComputerUseSettings } from './computer-use'
+import { AUTOFIX_MAX_FAILURES } from './autofix'
+import { DEFAULT_BOT_GLOBAL_SETTINGS, type BotGlobalSettings } from './bots'
+import type { IdleSessionsSettings } from './idle-release'
+import type { LanguageSetting, Locale } from './locale'
+import type { MarketServer, MarketSkill } from './marketplace'
+import type { DirectAddress } from './remote/protocol'
+import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
+import { BUILTIN_THEME_ID } from './themes'
+import type { AgentId, HarnessId } from './thread'
+import { DEFAULT_WORKING_STEPS, type WorkingStepLimit } from './workflow'
+
+/** Whether a host's first start has run, so it runs once. */
+export interface InitialSetup {
+  done: boolean
+}
+
+/** The first-run onboarding's steps, in order; Sign in only follows the Kettu account choice. */
+export const ONBOARDING_STEPS = ['welcome', 'choose', 'sign-in', 'agents'] as const
+export type OnboardingStep = (typeof ONBOARDING_STEPS)[number]
+
+/** Where the first-run onboarding stands: a fresh install starts it, an upgraded one skips it. */
+export interface OnboardingState {
+  done: boolean
+  step: OnboardingStep // where an unfinished onboarding resumes
+}
+
+/** What New session lists under the input: recent sessions, the latest artifacts, or nothing. */
+export const NEW_SESSION_LISTS = ['sessions', 'artifacts', 'off'] as const
+export type NewSessionList = (typeof NEW_SESSION_LISTS)[number]
+
+/** What sending while a turn runs does by default: queue it, or steer into the turn. */
+export const RUNNING_SENDS = ['queue', 'steer'] as const
+export type RunningSend = (typeof RUNNING_SENDS)[number]
+
+/** Which tool calls and runs open by default in a session's thread. */
+export const AUTO_EXPAND_TOOLS = ['none', 'failed', 'all'] as const
+export type AutoExpandTools = (typeof AUTO_EXPAND_TOOLS)[number]
+
+/** How far auto-expanded work in a thread opens: step list, card details, or full content. */
+export const AUTO_EXPAND_DEPTHS = ['groups', 'details', 'full'] as const
+export type AutoExpandDepth = (typeof AUTO_EXPAND_DEPTHS)[number]
+
+/** Whether thinking blocks in a thread start collapsed or expanded. */
+export const THOUGHT_EXPAND_MODES = ['collapsed', 'expanded'] as const
+export type ThoughtExpandMode = (typeof THOUGHT_EXPAND_MODES)[number]
+
+/**
+ * The model the requests Kettu makes itself ask: session titles, branch names, outline titles,
+ * commit messages and problem report drafts. `small`: a small model of the task's agent, else the
+ * session's; `session`: the session's agent and model; `pinned`: one agent and model for all.
+ */
+export type LightModel =
+  { mode: 'small' } | { mode: 'session' } | { mode: 'pinned'; agentId: AgentId; model: string }
+
+/**
+ * The model Kettu asks when translating thinking summaries. `follow`: use the general lightweight
+ * task model setting; `pinned`: override thinking translation with one dedicated agent and model.
+ */
+export type ThinkingTranslationModel =
+  { mode: 'follow' } | { mode: 'pinned'; agentId: AgentId; model: string }
+
+/** A pinned model's id at most, in characters. */
+export const LIGHT_MODEL_CHARS = 200
+
+export interface SettingsFile {
+  version: 1
+  agentRegistrationVersion?: 1
+  /** Set once direct connections were turned on for a host that already had remote access on. */
+  remoteDirectVersion?: 1
+  initialSetup: InitialSetup
+  general: {
+    language: LanguageSetting
+    defaultAgent: AgentId | null // null: pick one on the New session screen each time
+    sendKey: 'enter' | 'mod-enter' // Shift+Enter adds a new line for 'enter'; Enter does for 'mod-enter'
+    runningSend: RunningSend // what sending while a turn runs does; the other shortcut flips it
+    restoreLastSession: boolean
+    newSessionList: NewSessionList // what New session lists under the input
+    confirmQuitWhileRunning: boolean
+    openAtLogin: boolean // start at login, so routines keep their schedule
+    background: boolean // keep running with the tray icon after the last window closes
+    sessionTitles: boolean // a small model titles a session its agent leaves untitled
+    promptSuggestions: boolean // the agent guesses the next message after a turn, filled with Tab
+    continueAfterLimit: boolean // a session carries on when the window that stopped it resets
+    agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
+    lightModel: LightModel // replaced whole
+    thinkingTranslationModel: ThinkingTranslationModel // replaced whole
+  }
+  thread: {
+    outlineSummaries: boolean // a small model titles the outline's messages
+    promptCacheDropNotice: boolean // warn after a turn when measured prompt cache hits drop sharply
+    guidedQuestions: boolean // single-select advances questions and multi-question cards open a review step
+    autoExpandTools: AutoExpandTools // which tool steps and runs open by default
+    autoExpandDepth: AutoExpandDepth // how far auto-expanded steps open
+    thoughtExpand: ThoughtExpandMode // whether thinking blocks start collapsed or expanded
+    confirmLinks: boolean // ask before opening a site that has no `alwaysOpenIn` entry
+    openLinksIn: OpenLinksIn // where a click on a link in a reply opens it
+    // By site: its registrable domain, or the whole host when that is the domain. Replaced whole.
+    alwaysOpenIn: Record<string, LinkDestination>
+    webLinkPreviews: boolean // automatically fetch Open Graph previews for public web links in replies
+  }
+  appearance: {
+    theme: 'system' | 'light' | 'dark' // the color mode, which picks a theme's variant
+    colorTheme: string // an installed theme's id, or BUILTIN_THEME_ID
+    appIcon: AppIcon // the app's icon in the Dock, taskbar, windows and in-app brand marks
+    textSize: 'small' | 'default' | 'large' // the composer: 14, 15 or 16 px; thread prose a pixel less
+    codeSize: CodeSize // step for code blocks, inline code, the editor and diffs (-1, 0 or +1 px)
+    conversationWidth: ConversationWidth // default column width preset for the thread and composer
+    codeBlockWrap: boolean // wrap long lines in markdown code blocks by default
+    codeBlockExpand: boolean // show long markdown code blocks expanded instead of auto-collapsing
+    reduceMotion: 'system' | 'always'
+    zoom: ZoomLevel // Chromium's page zoom of the whole window
+    sidebarHover: boolean // pointing at the toggle of a collapsed sidebar shows it over the page
+    closeSidePanelWithLastTab: boolean // closing the last tab in the side panel collapses it instead of showing the panel list
+    sidebarOrder: SidebarPage[] // every page once, as the sidebar lists them; replaced whole
+    sidebarHidden: SidebarPage[] // pages the sidebar leaves out; replaced whole
+    fonts: UserFonts // replaced whole; a role left out keeps the theme's face
+    effortControl: 'dial' | 'segments' // how the model and agent menus show the effort levels
+  }
+  notifications: {
+    permission: boolean
+    turnEnded: boolean
+    error: boolean
+    routines: boolean // a routine's run ended, or its routines paused at a plan limit
+    updates: boolean // Kettu's new version downloaded, or waiting for a step of the user's
+    planLimits: boolean // a plan limit window at 90%, used up, or reset after it was used up
+    sound: boolean
+    badge: boolean // the Dock icon on macOS, the taskbar button on Windows
+    // macOS: the notch island shows what needs the user, in place of the notifications of the
+    // kinds it shows, while it runs
+    island: boolean
+  }
+  // Keyed by harness: the program picked for it, and its default agent's folder and visibility.
+  // configDir: a folder picked before agents could be added, which the default agent keeps.
+  // autoUpdate: false when Kettu's own install no longer follows the Registry's versions by itself.
+  agents: Partial<
+    Record<
+      HarnessId,
+      {
+        binaryPath?: string
+        configDir?: string
+        hidden?: true
+        enabled?: boolean
+        uninstalled?: true
+        autoUpdate?: false
+      }
+    >
+  >
+  addedAgents: AddedAgent[] // in the order they were added
+  disabledAgents: AgentId[] // turned off: never started, kept with everything they have
+  proxy: ProxySettings
+  terminal: {
+    shellPath?: string // picked in a native dialog; the platform default when absent
+    fontSize: 12 | 13 | 14
+    fontFamily?: string // an installed face tried before the theme's code font
+    ctrlCopyPaste: boolean // Windows and Linux: Ctrl+C copies a selection and Ctrl+V pastes
+  }
+  // worktreeRoot: where sessions' worktrees go; null puts them beside each project.
+  // autoFixMaxFailures: default consecutive AutoFix failure threshold before circuit-breaking.
+  git: { backgroundFetch: boolean; worktreeRoot: string | null; autoFixMaxFailures: number }
+  mcp: { kettu: { off: AgentId[] } } // the agents whose sessions get no Kettu MCP server
+  // What the Marketplace installed that Kettu keeps and hands to agents; keys live apart.
+  marketplace: { mcp: MarketServer[]; skills: MarketSkill[] }
+  // The permission mode each agent's new sessions start in; an agent with none starts as its own.
+  startModes: Partial<Record<AgentId, string>>
+  // When idle Claude Code sessions let their agent go; outOfView and inView in minutes.
+  idleSessions: IdleSessionsSettings
+  // How many workflow step sessions work at once across every task.
+  workflow: { maxWorkingSteps: WorkingStepLimit }
+  // How far a session's agent may go starting sessions through Kettu's session tools.
+  startedSessions: StartedSessionLimits
+  // Host-wide Bot concurrency cap and agent handoff toggle.
+  bots: BotGlobalSettings
+  // source: where updates come from; GitHub only never reaches Kettu's download service.
+  updates: { automatic: 'download' | 'restart' | 'notify' | 'off'; source: 'auto' | 'github' }
+  privacy: { hideAccount: boolean } // kept so older files still parse; loading turns it off
+  // Detailed records are on until this time (ms since the epoch); null when off.
+  diagnostics: { verboseUntil: number | null }
+  usage: {
+    fromComputer: boolean // read the agents' own logs
+    sidebar: 'today' | 'cost' | 'limit' | 'off' // what the sidebar's Usage row shows at its end
+    limits: 'used' | 'left' // plan limits as the share used or the share left
+  }
+  remote: {
+    enabled: boolean // paired devices may connect to this computer; keeps Kettu in the background
+    name: string | null // the name devices show for this computer; null for the system's
+    // Held on while remote access is on and no relay can carry connections, when devices have no
+    // other way.
+    direct: DirectSettings
+    // 保留旧字段以兼容既有配置文件与旧版客户端握手，已配对设备默认始终允许使用终端
+    terminal: boolean
+    // Whether the official Kettu relay is enabled while signed in to a Kettu account.
+    relay: boolean
+    // Host-selected official relay region ids; null picks automatically by measured latency.
+    relayRegions: string[] | null
+    // Client-side preferred relay node for connecting to remote hosts ('auto', 'official:<id>', or 'own:<origin>').
+    relayPreference: string
+    // Client-side toggle: automatically update connected SSH host daemons when Kettu Desktop updates.
+    autoUpdateSshDaemons: boolean
+    // Whether the owner's own relay is enabled alongside or instead of the Kettu relay.
+    ownRelayEnabled: boolean
+    // The owner's own relay, kept while turned off; its access key is kept apart, like the host's
+    // private key, and never in this file.
+    ownRelay: OwnRelaySettings | null
+    // Devices of the same Kettu account find this computer on the official relay and ask to be added.
+    discoverable: boolean
+  }
+  // 本机桌面应用控制设置；本机窗口与已配对主人设备均可读写（系统级权限授权仍在本机完成）
+  computerUse: ComputerUseSettings
+  // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
+  // the self-hosted mode, in which no process of this computer reaches them.
+  cloud: { enabled: boolean }
+  onboarding: OnboardingState
+}
+
+/** Legacy single relay selector preserved for patch/file migration from older hosts or clients. */
+export type RelayChoice = 'kettu' | 'own' | 'off'
+
+export const RELAY_CHOICES: readonly RelayChoice[] = ['kettu', 'own', 'off']
+
+/** A relay the owner runs: its origin, and the pin of its certificate when it is at an address. */
+export interface OwnRelaySettings {
+  url: string
+  pin: string | null
+}
+
+/** Devices connecting over TCP on the same network or a VPN, without the relay. */
+export interface DirectSettings {
+  enabled: boolean
+  /** Serve the web client over cleartext HTTP on the direct port (opt-in; off by default). */
+  web: boolean
+  // Picked at random the first time direct connections turn on, then kept, so firewall rules and
+  // forwarded ports stay valid.
+  port: number | null
+  addresses: DirectAddress[] // the owner's own, such as a forwarded port, listed before the found
+}
+
+/** Where a link opens: the system's default browser, or the session's page in Kettu's browser. */
+export type LinkDestination = 'browser' | 'session'
+export type OpenLinksIn = LinkDestination | 'ask'
+
+export const MAX_FONT_FAMILY_CHARS = 100
+
+/** The text the user may draw in a face of their own: the interface, replies and code. */
+/** The pages under New session in the sidebar, in their default order. */
+export const SIDEBAR_PAGES = ['overview', 'artifacts', 'routines', 'marketplace', 'usage'] as const
+export type SidebarPage = (typeof SIDEBAR_PAGES)[number]
+
+export function isSidebarPage(value: unknown): value is SidebarPage {
+  return (SIDEBAR_PAGES as readonly unknown[]).includes(value)
+}
+
+/** The known pages of a stored list, each once; anything else, such as a later version's, dropped. */
+export function readSidebarPages(value: unknown): SidebarPage[] {
+  return Array.isArray(value) ? [...new Set<unknown>(value)].filter(isSidebarPage) : []
+}
+
+/** A stored order, with each page it lacks put back after the page it follows by default. */
+export function readSidebarOrder(value: unknown): SidebarPage[] {
+  const order = readSidebarPages(value)
+  SIDEBAR_PAGES.forEach((page, i) => {
+    if (order.includes(page)) return
+    const before = i === 0 ? -1 : order.indexOf(SIDEBAR_PAGES[i - 1]!)
+    order.splice(before + 1, 0, page)
+  })
+  return order
+}
+
+export const USER_FONT_ROLES = ['ui', 'prose', 'code'] as const
+export type UserFontRole = (typeof USER_FONT_ROLES)[number]
+export type UserCjkFontKey = `${UserFontRole}Cjk`
+export const USER_FONT_KEYS = ['ui', 'prose', 'code', 'uiCjk', 'proseCjk', 'codeCjk'] as const
+export type UserFontKey = (typeof USER_FONT_KEYS)[number]
+
+/** The optional Chinese font key paired with a text role. */
+export function cjkFontKey(role: UserFontRole): UserCjkFontKey {
+  return `${role}Cjk`
+}
+
+/**
+ * Faces installed on the computer by role, each drawn before the theme's fallback. An optional
+ * `<role>Cjk` face follows the primary face for Chinese glyphs before falling back to the system.
+ */
+export type UserFonts = Partial<Record<UserFontKey, string>>
+
+/** One face name, safe to put in quotes in a CSS font stack: no quotes, separators or controls. */
+export function isFontFamilyName(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= MAX_FONT_FAMILY_CHARS &&
+    value === value.trim() &&
+    !/[\p{Cc}"'`\\;,{}()<>]/u.test(value)
+  )
+}
+
+/** The most sites the "Always open" choice remembers. */
+export const MAX_LINK_SITES = 500
+
+// Lowercase labels of letters, digits and hyphens, or an IPv6 address in brackets.
+const LINK_SITE = /^(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])$/
+
+/** Whether a host can be remembered for "Always open", as the URL parser writes hosts. */
+export function isLinkSite(site: string): boolean {
+  return site.length <= 253 && LINK_SITE.test(site)
+}
+
+/** An agent added beside a harness's default one, with a configuration folder of its own. */
+export interface AddedAgent {
+  id: AgentId // `<harness>~<slug>`, see `addedAgentId`
+  name: string
+  configDir: string // Kettu's own new folder, or one picked in a native dialog
+  created: boolean // Kettu made the folder, so removing the agent offers to move it to the trash
+  color?: AgentColor // the dot on its mark; absent in files from before it, see `agentColor`
+  /**
+   * Google Antigravity only: link `<configDir>/.gemini/config` to `~/.gemini/config` so global
+   * rules, skills and MCP config stay shared while sign-in and sessions remain isolated.
+   * Defaults to false (full environment isolation).
+   */
+  sharedConfig?: boolean
+}
+
+/** The colors of the dot that sets an added agent's mark apart from its harness's default. */
+export const AGENT_COLORS = ['teal', 'violet', 'amber', 'rose', 'green', 'slate'] as const
+export type AgentColor = (typeof AGENT_COLORS)[number] | 'none'
+
+export function isAgentColor(value: unknown): value is AgentColor {
+  return value === 'none' || (AGENT_COLORS as readonly unknown[]).includes(value)
+}
+
+/** An added agent's dot: its own color, else one by its place in the list; null for a default agent. */
+export function agentColor(agents: readonly AddedAgent[], id: AgentId): AgentColor | null {
+  const index = agents.findIndex((agent) => agent.id === id)
+  if (index < 0) return null
+  const color = agents[index]!.color
+  return color === 'none' ? null : (color ?? AGENT_COLORS[index % AGENT_COLORS.length]!)
+}
+
+/** The color a new agent gets: the first no other added agent has, else the first. */
+export function nextAgentColor(agents: readonly AddedAgent[]): AgentColor {
+  const taken = new Set(agents.map((agent) => agentColor(agents, agent.id)))
+  return AGENT_COLORS.find((color) => !taken.has(color)) ?? AGENT_COLORS[0]
+}
+
+/** The longest name an added agent may have. */
+export const AGENT_NAME_CHARS = 40
+
+/** The variable that moves each harness's configuration folder, for those that carry agents. */
+export const CONFIG_VARIABLES: Partial<Record<HarnessId, string>> = {
+  'claude-code': 'CLAUDE_CONFIG_DIR',
+  codex: 'CODEX_HOME',
+  deepseek: 'DSH_HOME',
+  codebuddy: 'CODEBUDDY_CONFIG_DIR',
+}
+
+/** The six selectable desktop app icons, in picker order. */
+export const APP_ICONS = [
+  'kettu',
+  'ink',
+  'paper',
+  'orange-flat',
+  'ink-sheets',
+  'paper-sheets',
+] as const
+export type AppIcon = (typeof APP_ICONS)[number]
+
+export function isAppIcon(value: unknown): value is AppIcon {
+  return (APP_ICONS as readonly unknown[]).includes(value)
+}
+
+/** Accepts the six icon ids and the legacy `'default'` alias; returns null for anything else. */
+export function normalizeAppIcon(value: unknown): AppIcon | null {
+  if (value === 'default') return 'kettu'
+  return isAppIcon(value) ? value : null
+}
+
+/** The font size presets for code blocks, inline code, the editor and diffs. */
+export const CODE_SIZES = ['small', 'default', 'large'] as const
+export type CodeSize = (typeof CODE_SIZES)[number]
+
+export function isCodeSize(value: unknown): value is CodeSize {
+  return (CODE_SIZES as readonly unknown[]).includes(value)
+}
+
+/** The default width presets for the conversation column (thread and composer). */
+export const CONVERSATION_WIDTHS = ['standard', 'wide'] as const
+export type ConversationWidth = (typeof CONVERSATION_WIDTHS)[number]
+
+export function isConversationWidth(value: unknown): value is ConversationWidth {
+  return (CONVERSATION_WIDTHS as readonly unknown[]).includes(value)
+}
+
+/** Chrome's page zoom steps from 80% to 150%. */
+export const ZOOM_LEVELS = [0.8, 0.9, 1, 1.1, 1.25, 1.5] as const
+export type ZoomLevel = (typeof ZOOM_LEVELS)[number]
+export type ZoomStep = -1 | 0 | 1
+
+export type ProxySettings =
+  { mode: 'environment' } | { mode: 'custom'; url: string; noProxy: string }
+
+export const DEFAULT_SETTINGS: SettingsFile = {
+  version: 1,
+  agentRegistrationVersion: 1,
+  remoteDirectVersion: 1,
+  initialSetup: { done: false },
+  general: {
+    language: 'system',
+    defaultAgent: null,
+    sendKey: 'enter',
+    runningSend: 'queue',
+    restoreLastSession: true,
+    newSessionList: 'sessions',
+    confirmQuitWhileRunning: true,
+    openAtLogin: false,
+    background: false,
+    sessionTitles: true,
+    promptSuggestions: true,
+    continueAfterLimit: true,
+    agentPasswords: false,
+    lightModel: { mode: 'small' },
+    thinkingTranslationModel: { mode: 'follow' },
+  },
+  thread: {
+    outlineSummaries: true,
+    promptCacheDropNotice: false,
+    guidedQuestions: false,
+    autoExpandTools: 'none',
+    autoExpandDepth: 'details',
+    thoughtExpand: 'collapsed',
+    confirmLinks: true,
+    openLinksIn: 'browser',
+    alwaysOpenIn: {},
+    webLinkPreviews: true,
+  },
+  appearance: {
+    theme: 'system',
+    colorTheme: BUILTIN_THEME_ID,
+    appIcon: 'kettu',
+    textSize: 'default',
+    codeSize: 'default',
+    conversationWidth: 'standard',
+    codeBlockWrap: false,
+    codeBlockExpand: false,
+    reduceMotion: 'system',
+    zoom: 1.1,
+    sidebarHover: true,
+    closeSidePanelWithLastTab: false,
+    sidebarOrder: [...SIDEBAR_PAGES],
+    sidebarHidden: [],
+    fonts: {},
+    effortControl: 'segments',
+  },
+  notifications: {
+    permission: true,
+    turnEnded: true,
+    error: true,
+    routines: true,
+    updates: true,
+    planLimits: true,
+    sound: false,
+    badge: true,
+    island: true,
+  },
+  agents: {},
+  addedAgents: [],
+  disabledAgents: [],
+  proxy: { mode: 'environment' },
+  terminal: { fontSize: 13, ctrlCopyPaste: false },
+  git: { backgroundFetch: false, worktreeRoot: null, autoFixMaxFailures: AUTOFIX_MAX_FAILURES },
+  mcp: { kettu: { off: [] } },
+  marketplace: { mcp: [], skills: [] },
+  startModes: {},
+  idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null },
+  workflow: { maxWorkingSteps: DEFAULT_WORKING_STEPS },
+  startedSessions: { ...DEFAULT_STARTED_LIMITS },
+  bots: { ...DEFAULT_BOT_GLOBAL_SETTINGS },
+  updates: { automatic: 'notify', source: 'github' },
+  privacy: { hideAccount: false },
+  diagnostics: { verboseUntil: null },
+  usage: { fromComputer: false, sidebar: 'today', limits: 'left' },
+  remote: {
+    enabled: false,
+    name: null,
+    direct: { enabled: true, web: false, port: null, addresses: [] },
+    terminal: true,
+    relay: false,
+    relayRegions: null,
+    relayPreference: 'auto',
+    autoUpdateSshDaemons: false,
+    ownRelayEnabled: false,
+    ownRelay: null,
+    discoverable: false,
+  },
+  computerUse: { enabled: false, allowedApps: [], pauseOnUse: true, stopShortcut: '' },
+  cloud: { enabled: false },
+  onboarding: { done: false, step: 'welcome' },
+}
+
+/** The zoom one step in (1) or out (-1), held at the ends; 0 returns to the default. */
+export function stepZoom(zoom: ZoomLevel, step: ZoomStep): ZoomLevel {
+  if (step === 0) return DEFAULT_SETTINGS.appearance.zoom
+  const at = ZOOM_LEVELS.indexOf(zoom) + step
+  return ZOOM_LEVELS[Math.min(Math.max(at, 0), ZOOM_LEVELS.length - 1)]!
+}
+
+/**
+ * Changes to a kept list, applied to the list the settings owner holds when the patch arrives:
+ * `put` adds an entry or replaces the one with its id, in place, and `remove` drops ids. Removes
+ * apply first.
+ */
+export interface ListEdit<T> {
+  put?: T[]
+  remove?: string[]
+}
+
+export function applyListEdit<T extends { id: string }>(
+  list: readonly T[],
+  edit: ListEdit<T>,
+): T[] {
+  const removed = new Set(edit.remove)
+  const next = list.filter((item) => !removed.has(item.id))
+  for (const item of edit.put ?? []) {
+    const at = next.findIndex((other) => other.id === item.id)
+    if (at < 0) next.push(item)
+    else next[at] = item
+  }
+  return next
+}
+
+/**
+ * A change from the renderer. Sections merge key by key; `proxy` is replaced whole.
+ * Executable paths and configuration folders can only be cleared here (`null`); setting one goes
+ * through a native dialog in main, so the renderer never sends a path to a program or folder.
+ */
+export interface SettingsPatch {
+  general?: Partial<SettingsFile['general']>
+  thread?: Partial<SettingsFile['thread']>
+  appearance?: Partial<SettingsFile['appearance']>
+  notifications?: Partial<SettingsFile['notifications']>
+  agents?: Partial<
+    Record<
+      HarnessId,
+      {
+        binaryPath?: null
+        configDir?: null
+        hidden?: boolean
+        enabled?: boolean
+        uninstalled?: boolean
+        autoUpdate?: boolean
+      }
+    >
+  >
+  proxy?: ProxySettings
+  terminal?: {
+    shellPath?: null
+    fontSize?: SettingsFile['terminal']['fontSize']
+    fontFamily?: string | null // null goes back to the theme's code font
+    ctrlCopyPaste?: boolean
+  }
+  git?: Partial<SettingsFile['git']>
+  mcp?: { kettu: { off: AgentId[] } } // the list is replaced whole
+  // Each list is replaced whole, then its edit is applied; an edit is for a client that must not
+  // overwrite what another changed meanwhile.
+  marketplace?: {
+    mcp?: MarketServer[]
+    skills?: MarketSkill[]
+    mcpEdit?: ListEdit<MarketServer>
+    skillsEdit?: ListEdit<MarketSkill>
+  }
+  disabledAgents?: AgentId[] // replaced whole
+  startModes?: Partial<Record<AgentId, string | null>> // merged by agent; null clears one
+  idleSessions?: Partial<SettingsFile['idleSessions']>
+  workflow?: Partial<SettingsFile['workflow']>
+  startedSessions?: Partial<SettingsFile['startedSessions']>
+  bots?: Partial<BotGlobalSettings>
+  updates?: Partial<SettingsFile['updates']>
+  privacy?: Partial<SettingsFile['privacy']>
+  diagnostics?: Partial<SettingsFile['diagnostics']>
+  computerUse?: Partial<SettingsFile['computerUse']> // allowedApps is replaced whole
+  cloud?: Partial<SettingsFile['cloud']>
+  onboarding?: Partial<OnboardingState>
+  usage?: Partial<SettingsFile['usage']>
+  remote?: {
+    enabled?: boolean
+    name?: string | null
+    // `port` from 1024: below it a port may need privileges; the list is replaced whole.
+    direct?: { enabled?: boolean; web?: boolean; port?: number; addresses?: DirectAddress[] }
+    terminal?: boolean
+    // Boolean switches the official relay independently; legacy choice strings remain accepted.
+    relay?: RelayChoice | boolean
+    // Explicit official relay region ids for the host, or null for automatic selection.
+    relayRegions?: string[] | null
+    // Client-side preferred relay node ('auto', 'official:<id>', or 'own:<origin>').
+    relayPreference?: string
+    // Client-side toggle: automatically update connected SSH host daemons with Kettu Desktop.
+    autoUpdateSshDaemons?: boolean
+    // Enables or disables the saved own relay without touching the official relay toggle.
+    ownRelayEnabled?: boolean
+    discoverable?: boolean
+  }
+}
+
+/** The part of the settings the agent host receives. */
+export interface HostSettings {
+  locale: Locale // the language of the text the host writes for the user
+  initialSetupDone: boolean // the first start has run, so the host does not offer it again
+  agents: SettingsFile['agents']
+  addedAgents: AddedAgent[]
+  disabledAgents: AgentId[]
+  proxy: ProxySettings
+  git: SettingsFile['git']
+  mcp: SettingsFile['mcp']
+  marketplace: SettingsFile['marketplace']
+  startModes: SettingsFile['startModes']
+  idleSessions: SettingsFile['idleSessions']
+  workflow: SettingsFile['workflow']
+  startedSessions: SettingsFile['startedSessions']
+  bots?: BotGlobalSettings
+  usage: { fromComputer: boolean }
+  sessionTitles: boolean // write a title for a session its agent leaves untitled
+  promptSuggestions: boolean // ask the agent for a guess at the next message after each turn
+  continueAfterLimit: boolean // carry a session on when the window that stopped it resets
+  agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
+  lightModel: LightModel // which model Kettu's own requests ask
+  thinkingTranslationModel?: ThinkingTranslationModel // optional dedicated model override for thinking translations
+  defaultAgent: AgentId | null // the agent new sessions start with, which answers artifacts' questions
+  computerUse: ComputerUseSettings
+  // Kettu's download service may be asked, as for the harness compatibility manifest: off in
+  // Local mode and with GitHub only as the download source.
+  downloadService: boolean
+}
+
+/** The part of the settings the terminal host receives. */
+export interface TerminalSettings {
+  shellPath: string | null
+  fontSize: SettingsFile['terminal']['fontSize']
+  allowDevices: boolean // `remote.terminal`: paired devices' ports may use the terminals
+}

@@ -1,0 +1,2407 @@
+// Settings > Agents: the agents a user picks to work with, each a harness with a configuration
+// folder and a name, with its account, sign-in, API key, usage and configuration. Installs and
+// updates are Settings > Harnesses'.
+
+import { useEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
+import {
+  Add01Icon,
+  Alert02Icon,
+  Cancel01Icon,
+  CheckmarkCircle02Icon,
+  ComputerTerminal01Icon,
+  Edit02Icon,
+  FolderOpenIcon,
+  Key01Icon,
+  Link01Icon,
+  RefreshIcon,
+  Shield01Icon,
+  SquareLock02Icon,
+  Upload01Icon,
+} from '@hugeicons/core-free-icons'
+import { useTranslation } from 'react-i18next'
+import { useShallow } from 'zustand/react/shallow'
+import type {
+  AgentAccount,
+  AgentStatus,
+  AgyFolderProbe,
+  AgyKeychainProbe,
+} from '@shared/agent-host'
+import { AUTH_MODE_ENV, MANAGED_PROVIDER_ENV } from '@shared/provider-config'
+import {
+  AuthModeRow,
+  ProviderApiKeyFields,
+  saveProviderKey,
+  type KeyValue,
+} from './agent-provider-panel'
+import type { PickedTextFile } from '@shared/ipc'
+import {
+  CODEBUDDY_SITES,
+  isFullAccessMode,
+  KEY_ONLY_ADDED_HARNESSES,
+  signsInWithKeyOnly,
+  takesClaudeSettings,
+  takesCodebuddySettings,
+  takesStartMode,
+  type CodebuddySite,
+} from '@shared/agents'
+import { takesAutoCompact } from '@shared/auto-compact'
+import {
+  AGENT_COLORS,
+  AGENT_NAME_CHARS,
+  agentColor,
+  isAgentColor,
+  type AgentColor,
+} from '@shared/settings'
+import { MULTI_AGENT_HARNESSES, type AgentId, type HarnessId } from '@shared/thread'
+import { AgentMark, AgentTile } from '@renderer/components/agents/agent-mark'
+import { Icon } from '@renderer/components/affect/app-shell'
+import { useRefresh } from '@renderer/components/refresh'
+import { joinPlanTier } from '@renderer/features/account/model'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@renderer/components/ui/alert-dialog'
+import { Checkbox } from '@renderer/components/ui/checkbox'
+import { Dialog, DialogClose, DialogDescription, DialogTitle } from '@renderer/components/ui/dialog'
+import { RadioGroup, RadioGroupItem } from '@renderer/components/ui/radio-group'
+import { AgentStateLine } from '@renderer/features/agents/agent-state'
+import { programCopy } from '@renderer/features/agents/harness-problem'
+import { readiness, type AgentReadiness } from '@renderer/features/agents/readiness'
+import { agentSignInEnd, signInEndValue } from '@renderer/features/agents/sign-in-end'
+import { signInTerminal } from '@renderer/features/agents/sign-in-terminal'
+import { errorMessage } from '@renderer/lib/host'
+import { newestLimits } from '@renderer/lib/plan-readings'
+import { isWeb } from '@renderer/lib/platform'
+import { useNow } from '@renderer/lib/use-now'
+import { cn } from '@renderer/lib/utils'
+import { clearFirstRead, readFirstOptions } from '@renderer/features/session/new-session/prepared'
+import {
+  optionsLoaded,
+  optionsOn,
+  readHostAgentOptions,
+  useAgentOptionsStore,
+} from '@renderer/stores/agent-options'
+import {
+  addableHarnesses,
+  cancelAgentSignIn,
+  signInAgent,
+  usePlanReadings,
+  useSignInPage,
+  type AgentsStoreHook,
+} from '@renderer/stores/agents'
+import { useHostScope } from '@renderer/stores/host-scope'
+import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
+import { openAgentSettings, openHarnessSettings, openMarketplace } from '@renderer/stores/view'
+import {
+  Fact,
+  ListMeter,
+  MovedAccountsNotice,
+  ProblemFixButton,
+  SignInNotice,
+  UsageGroup,
+  WithCode,
+} from './agent-parts'
+import { AgentProviders, ModelProviders, ProviderBalances } from './agent-providers'
+import {
+  currentLimits,
+  FOLLOW_AGENT,
+  harnessVersion,
+  startModeView,
+  useAction,
+  useAgentOptionsRead,
+  useAgentReads,
+  useHasOtherAgents,
+  VENDORS,
+} from './agent-helpers'
+import {
+  CONFIRM,
+  CommandLine,
+  ControlError,
+  DangerButton,
+  IconAction,
+  PathText,
+  Pill,
+  Segmented,
+  SetButton,
+  SetInput,
+  SettingSelect,
+  SettingSwitch,
+  Skel,
+  Spin,
+} from './controls'
+import { AntigravityLoginDialog } from './antigravity-login-dialog'
+import { consumePendingAgyLogin, requestAgyLoginDialog } from './antigravity-login-state'
+import { AutoCompactRows } from './auto-compact-rows'
+import { AgentCapabilitiesGroup } from './agent-capabilities'
+import { ClaudeSettingsRows } from './claude-settings-rows'
+import { CodebuddySettingsRows } from './codebuddy-settings-rows'
+import { FavoriteModelsGroup } from './favorite-models'
+import { AgentTerminalRow } from '@renderer/features/marketplace/mcp-terminal'
+import { PlaceRow } from './places'
+import {
+  Choice,
+  DIALOG_FIELD,
+  SettingsDialogBody,
+  SettingsDialogContent,
+  SettingsDialogFooter,
+  SettingsDialogHeader,
+  SettingsField,
+} from './settings-dialog'
+import {
+  EmptyRow,
+  GroupLabel,
+  ItemPageHeader,
+  ItemRow,
+  RowFrame,
+  RowGroup,
+  RowLine,
+  RowShell,
+  RowText,
+} from './rows'
+import { entryText } from './model'
+import { useApply } from './use-apply'
+
+/** How long the dialog waits for the host to list an agent it just added, before giving up. */
+const ADDED_WAIT_MS = 10_000
+
+/** Resolves once the host lists the agent, which follows the settings change that added it. */
+function listed(agents: AgentsStoreHook, agentId: AgentId): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const known = agents.getState().byId[agentId]
+    if (known && known.registered !== false) return resolve()
+    const timer = setTimeout(() => {
+      stop()
+      reject(new Error(`${agentId} did not appear`))
+    }, ADDED_WAIT_MS)
+    const stop = agents.subscribe((state) => {
+      const status = state.byId[agentId]
+      if (!status || status.registered === false) return
+      clearTimeout(timer)
+      stop()
+      resolve()
+    })
+  })
+}
+
+function useAddable(): AgentStatus[] {
+  const { useAgentsStore } = useHostScope()
+  return useAgentsStore(useShallow((s) => addableHarnesses(s.order, s.byId)))
+}
+
+/**
+ * What the account line says. A missing program or a failed start comes first. An email is shown
+ * as itself; an account without one is named by how it signs in or its plan, and an agent that
+ * signs in to each provider itself by those providers. Null when Kettu knows none of these.
+ */
+function accountIdentity(
+  status: AgentStatus,
+  account: AgentAccount | null,
+  ready: AgentReadiness,
+  reading: boolean,
+  text: (key: 'agents.needsSignInLine' | 'agents.readingAccount') => string,
+): { tone: 'clear' | 'quiet' | 'failed'; text: string } | null {
+  if (ready.kind === 'failed') return { tone: 'failed', text: ready.message }
+  if (ready.kind === 'missing') return { tone: 'clear', text: ready.message }
+  const email = account?.email?.trim()
+  if (email) return { tone: 'clear', text: email }
+  const label = account?.label.trim()
+  if (label) return { tone: 'clear', text: joinPlanTier(label, account?.tier) }
+  if (ready.kind === 'sign-in') return { tone: 'quiet', text: text('agents.needsSignInLine') }
+  const providers = status.modelProviders?.map((provider) => provider.id) ?? []
+  if (providers.length > 0) return { tone: 'clear', text: providers.join(' · ') }
+  if (reading && status.capabilities.account)
+    return { tone: 'quiet', text: text('agents.readingAccount') }
+  return null
+}
+
+/** One agent in the list: its name, then its account and plan, and its plan usage at the end. */
+export function AgentListItem({ status }: { status: AgentStatus }) {
+  const { t } = useTranslation('settings')
+  const dot = useScopedDot(status)
+  const hasOthers = useHasOtherAgents(status)
+  const now = useNow()
+  const ready = readiness(status)
+  const reading = useAgentReads(status)
+  const account = status.account?.kind === 'none' ? null : status.account
+  const limits = currentLimits(newestLimits(usePlanReadings(), status), now)
+  const off = status.disabled === true
+  const identity = accountIdentity(status, account, ready, reading, (key) => t(key))
+  const blocked = ready.kind === 'missing' || ready.kind === 'failed'
+  const email = account?.email?.trim() ?? ''
+  const label = account?.label.trim() ?? ''
+  // The plan follows the email; without one, the plan or sign-in method is the account itself.
+  const plan = !blocked && email && label ? joinPlanTier(label, account?.tier) : ''
+  const line = [identity?.text, plan].filter(Boolean).join(' · ')
+  const end: ReactNode =
+    ready.kind === 'sign-in' ? (
+      <Pill tone="attention">{t('agents.signInPill')}</Pill>
+    ) : limits.length > 0 ? (
+      <ListMeter limits={limits} />
+    ) : status.capabilities.reports ? (
+      <ListMeter limits={[]} reading={reading} />
+    ) : null
+  return (
+    <ItemRow
+      item={status.id}
+      label={status.name}
+      onOpen={() => openAgentSettings(status.id)}
+      tile={
+        <span className={cn('k-agent-mark', off && 'k-off')}>
+          <AgentTile agent={status.id} size={32} dot={dot} />
+        </span>
+      }
+      name={
+        <>
+          <span className="k-name">{status.name}</span>
+          {status.isDefault && hasOthers && <Pill>{t('agents.default')}</Pill>}
+          {off && <Pill>{t('agents.turnedOff')}</Pill>}
+        </>
+      }
+      right={off ? null : end}
+    >
+      {line && (
+        <small title={line} className={identity?.tone === 'failed' ? 'k-error' : undefined}>
+          {line}
+        </small>
+      )}
+    </ItemRow>
+  )
+}
+
+/** The list's own action: add an agent. */
+export function AgentsGroupActions() {
+  return <AddAgentButton primary />
+}
+
+/** Adding stays discoverable before the first harness is installed. */
+function AddAgentButton({ primary = false }: { primary?: boolean }) {
+  const { t } = useTranslation('settings')
+  const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const addable = useAddable()
+  const add = (): void => {
+    if (addable.length === 0) openHarnessSettings(null)
+    else setOpen(true)
+  }
+  return (
+    <>
+      <SetButton
+        ref={trigger}
+        variant={primary ? 'primary' : 'ghost'}
+        icon={<Icon icon={Add01Icon} size={14} />}
+        onClick={add}
+      >
+        {t('agents.add.button')}
+      </SetButton>
+      <AddAgentDialog open={open} onOpenChange={setOpen} harnesses={addable} finalFocus={trigger} />
+    </>
+  )
+}
+
+export function NoAgents() {
+  const { t } = useTranslation('settings')
+  const addable = useAddable()
+  return (
+    <EmptyRow
+      title={t('agents.empty.title')}
+      hint={t(addable.length > 0 ? 'agents.empty.installed' : 'agents.empty.description')}
+      action={<AddAgentButton primary />}
+    />
+  )
+}
+
+/** Under the list: installation and registration are separate choices. */
+export function AgentsFooter() {
+  const { t } = useTranslation('settings')
+  return (
+    <p className="ui-sg-hint">
+      {t('agents.footerBefore')}
+      <button type="button" onClick={() => openHarnessSettings(null)} className="k-link">
+        {t('sections.harnesses')}
+      </button>
+      {t('agents.footerAfter')}
+      <span className="block">{t('agents.registrationNote')}</span>
+    </p>
+  )
+}
+
+type Login = 'terminal' | 'api-key' | 'third-party'
+type AgyConfigMode = 'isolated' | 'shared'
+type AgyInitialSource = 'oauth' | 'keychain' | 'file'
+
+function agySlugPreview(rawName: string): string {
+  const slug = rawName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24)
+  return `~/.kettu/agents/antigravity~${slug || 'account'}`
+}
+
+/**
+ * Adding an agent: its harness, its name and accent dot, its folder (managed or existing), and
+ * how it signs in. Follows the finalized B+ layout for Antigravity multi-account isolation.
+ */
+function AddAgentDialog({
+  open,
+  onOpenChange,
+  harnesses,
+  finalFocus,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  harnesses: AgentStatus[]
+  /** Takes focus on close: the dialog's autofocused field is taken for the opener otherwise. */
+  finalFocus: RefObject<HTMLElement | null>
+}) {
+  const { api, hostId, request, useAgentsStore, useSettingsStore } = useHostScope()
+  const { t } = useTranslation(['settings', 'common'])
+  const [harness, setHarness] = useState<HarnessId>(harnesses[0]?.harnessId ?? 'claude-code')
+  const [name, setName] = useState('')
+  const [pickedColor, setPickedColor] = useState<AgentColor>('teal')
+  const [colorTouched, setColorTouched] = useState(false)
+  const [folder, setFolder] = useState<'default' | 'new' | 'existing'>('default')
+  const [picked, setPicked] = useState<string | null>(null)
+  const [login, setLogin] = useState<Login>('terminal')
+  const [site, setSite] = useState<CodebuddySite>('international')
+  const [key, setKey] = useState<KeyValue>({ baseUrl: '', key: '', model: '' })
+  const [agyConfigMode, setAgyConfigMode] = useState<AgyConfigMode>('isolated')
+  const [agySource, setAgySource] = useState<AgyInitialSource>('oauth')
+  const [folderProbe, setFolderProbe] = useState<AgyFolderProbe | null>(null)
+  const [probingFolder, setProbingFolder] = useState(false)
+  const [keychainProbe, setKeychainProbe] = useState<AgyKeychainProbe | null>(null)
+  const [probingKeychain, setProbingKeychain] = useState(false)
+  const [pickedTokenFile, setPickedTokenFile] = useState<PickedTextFile | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const folderProbeSeq = useRef(0)
+  const keychainProbeSeq = useRef(0)
+  const chosen = harnesses.find((h) => h.harnessId === harness) ?? harnesses[0]
+  const canUseDefault = chosen?.registered === false
+  const multiple = !!chosen && MULTI_AGENT_HARNESSES.includes(chosen.harnessId)
+  const selectedFolder =
+    chosen?.harnessId === 'deepseek' && login === 'third-party'
+      ? 'new'
+      : folder === 'default' && !canUseDefault
+        ? 'new'
+        : folder
+  const useDefault = selectedFolder === 'default'
+  const isAddedAgy = !useDefault && chosen?.harnessId === 'antigravity'
+  const agyTooOld = isAddedAgy && !!chosen?.isolation && !chosen.isolation.supported
+  const existingHasUsableToken =
+    isAddedAgy && selectedFolder === 'existing' && picked !== null && folderProbe?.usable === true
+  const trimmed = useDefault ? (chosen?.harnessName ?? '') : name.trim()
+  const tooLong = [...trimmed].length > AGENT_NAME_CHARS
+  const providers = chosen?.apiKey?.providers ?? false
+  const customDsh = !useDefault && chosen?.harnessId === 'deepseek' && login === 'third-party'
+  // An added agent of such a harness has no other sign-in, and picks the site its key is from.
+  const keyOnly = !useDefault && !!chosen && KEY_ONLY_ADDED_HARNESSES.includes(chosen.harnessId)
+  // A harness Kettu hands no key to, such as Google Antigravity, signs in on the agent's page.
+  const takesKey = !!chosen?.apiKey
+  const loginMode: Login = customDsh
+    ? 'third-party'
+    : keyOnly
+      ? 'api-key'
+      : takesKey && login !== 'third-party'
+        ? login
+        : 'terminal'
+  const agySourceValid =
+    !isAddedAgy ||
+    loginMode === 'api-key' ||
+    existingHasUsableToken ||
+    agySource === 'oauth' ||
+    (agySource === 'keychain' && keychainProbe?.available === true) ||
+    (agySource === 'file' && pickedTokenFile !== null)
+  const valid =
+    !!chosen &&
+    !agyTooOld &&
+    trimmed.length > 0 &&
+    !tooLong &&
+    (useDefault || multiple) &&
+    (selectedFolder !== 'existing' || picked !== null) &&
+    (!customDsh || (selectedFolder === 'new' && !!key.baseUrl.trim() && !!key.model.trim())) &&
+    (useDefault || loginMode === 'terminal' || key.key.trim().length > 0) &&
+    agySourceValid
+
+  const runFolderProbe = (folderPath: string): void => {
+    const seq = ++folderProbeSeq.current
+    setFolderProbe(null)
+    setProbingFolder(true)
+    void request('agents.probeAgyFolder', { folder: folderPath })
+      .then((result) => {
+        if (folderProbeSeq.current === seq) setFolderProbe(result)
+      })
+      .catch(() => {
+        if (folderProbeSeq.current === seq) setFolderProbe(null)
+      })
+      .finally(() => {
+        if (folderProbeSeq.current === seq) setProbingFolder(false)
+      })
+  }
+
+  const runKeychainProbe = (): void => {
+    const seq = ++keychainProbeSeq.current
+    setProbingKeychain(true)
+    void request('agents.probeAgyKeychain', undefined)
+      .then((result) => {
+        if (keychainProbeSeq.current === seq) setKeychainProbe(result)
+      })
+      .catch(() => {
+        if (keychainProbeSeq.current === seq) setKeychainProbe({ available: false, email: null })
+      })
+      .finally(() => {
+        if (keychainProbeSeq.current === seq) setProbingKeychain(false)
+      })
+  }
+
+  const reset = (): void => {
+    folderProbeSeq.current++
+    keychainProbeSeq.current++
+    setName('')
+    setPickedColor('teal')
+    setColorTouched(false)
+    setFolder('default')
+    setPicked(null)
+    setLogin('terminal')
+    setSite('international')
+    setKey({ baseUrl: '', key: '', model: '' })
+    setAgyConfigMode('isolated')
+    setAgySource('oauth')
+    setFolderProbe(null)
+    setProbingFolder(false)
+    setKeychainProbe(null)
+    setProbingKeychain(false)
+    setPickedTokenFile(null)
+    setError(null)
+    setBusy(false)
+  }
+
+  const pick = async (): Promise<void> => {
+    try {
+      const path = await api.dialogs.chooseAgentFolder()
+      if (path) {
+        setPicked(path)
+        setFolder('existing')
+        if (chosen?.harnessId === 'antigravity') runFolderProbe(path)
+      }
+    } catch (e) {
+      setError(errorMessage(e))
+    }
+  }
+
+  const pickTokenFile = async (): Promise<void> => {
+    try {
+      const pickedFile = await api.dialogs.chooseTokenFile()
+      if (pickedFile) {
+        setPickedTokenFile(pickedFile)
+        setAgySource('file')
+        setError(null)
+      }
+    } catch (e) {
+      setError(errorMessage(e))
+    }
+  }
+
+  const toggleAltSource = (target: 'keychain' | 'file'): void => {
+    setError(null)
+    if (agySource === target) {
+      setAgySource('oauth')
+      return
+    }
+    if (target === 'keychain') {
+      setAgySource('keychain')
+      if (!keychainProbe && !probingKeychain) runKeychainProbe()
+      return
+    }
+    if (pickedTokenFile) {
+      setAgySource('file')
+    } else {
+      void pickTokenFile()
+    }
+  }
+
+  const submit = async (event: FormEvent): Promise<void> => {
+    event.preventDefault()
+    if (!valid || busy || !chosen) return
+    setBusy(true)
+    setError(null)
+    let createdId: AgentId | null = null
+    try {
+      const id = useDefault
+        ? chosen.harnessId
+        : await api.settings.addAgent(
+            chosen.harnessId,
+            trimmed,
+            selectedFolder === 'new' ? null : picked,
+            isAddedAgy ? { sharedConfig: agyConfigMode === 'shared' } : undefined,
+          )
+      if (!useDefault) createdId = id
+      if (useDefault) {
+        await useSettingsStore.getState().update({
+          agents: { [chosen.harnessId]: { enabled: true, hidden: false } },
+        })
+      } else if (colorTouched) {
+        await api.settings.setAgentColor(id, pickedColor).catch(() => {})
+      }
+      await listed(useAgentsStore, id)
+      if (keyOnly) {
+        await request('agents.setCodebuddySite', { agentId: id, change: { site } })
+      }
+      if (!useDefault && loginMode !== 'terminal') {
+        const mode = customDsh ? 'custom' : 'api'
+        const status: AgentStatus = {
+          ...chosen,
+          id,
+          isDefault: false,
+          apiKey: chosen.apiKey
+            ? {
+                ...chosen.apiKey,
+                authMode: mode,
+                providers: customDsh || chosen.apiKey.providers,
+              }
+            : null,
+        }
+        if (customDsh) await api.setAgentEnv(id, AUTH_MODE_ENV, 'custom')
+        await saveProviderKey(request, api, status, key, (k, opts) =>
+          String(t(k as never, opts as never)),
+        )
+        if (['codex', 'antigravity', 'deepseek'].includes(chosen.harnessId) && !customDsh) {
+          await api.setAgentEnv(id, AUTH_MODE_ENV, 'api')
+        }
+      }
+      if (isAddedAgy && loginMode === 'terminal' && !existingHasUsableToken) {
+        if (agySource === 'keychain') {
+          await request('agents.importAgyToken', {
+            agentId: id,
+            source: { kind: 'keychain' },
+          })
+        } else if (agySource === 'file' && pickedTokenFile) {
+          await request('agents.importAgyToken', {
+            agentId: id,
+            source: { kind: 'file', content: pickedTokenFile.content },
+          })
+        } else if (agySource === 'oauth') {
+          requestAgyLoginDialog(id)
+        }
+      }
+      clearFirstRead(hostId, id)
+      onOpenChange(false)
+      reset()
+      openAgentSettings(id)
+    } catch (e) {
+      // Roll back newly created agent if post-creation setup (e.g. API key probe) failed.
+      if (createdId) {
+        await api.settings.removeAgent(createdId, selectedFolder === 'new').catch(() => {})
+      }
+      setError(errorMessage(e))
+      setBusy(false)
+    }
+  }
+
+  const submitLabel = isAddedAgy
+    ? existingHasUsableToken
+      ? t('agents.add.submit')
+      : agySource === 'keychain'
+        ? t('agents.antigravity.submitImportKeychain')
+        : agySource === 'file'
+          ? t('agents.antigravity.submitImportFile')
+          : t('agents.antigravity.submitAndSignIn')
+    : t('agents.add.submit')
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        onOpenChange(next)
+        if (!next) reset()
+      }}
+    >
+      <SettingsDialogContent
+        className="top-14 flex max-h-[calc(100%-88px)] flex-col overflow-hidden sm:max-w-138"
+        finalFocus={finalFocus}
+      >
+        <form className="contents" onSubmit={(event) => void submit(event)}>
+          <div className="k-agy-head">
+            <div className="k-agy-head__row">
+              <div className="k-agy-head__lead">
+                {chosen && (
+                  <AgentTile
+                    agent={chosen.harnessId}
+                    size={36}
+                    dot={useDefault ? null : pickedColor}
+                  />
+                )}
+                <div className="k-agy-head__text">
+                  <DialogTitle className="kettu-sd__title">{t('agents.add.title')}</DialogTitle>
+                  <DialogDescription className="k-agy-head__desc">
+                    {isAddedAgy
+                      ? t('agents.antigravity.addDescription')
+                      : t('agents.add.description')}
+                  </DialogDescription>
+                </div>
+              </div>
+              <DialogClose
+                render={
+                  <button
+                    type="button"
+                    className="ui-as-icon-btn"
+                    aria-label={t('common:actions.close')}
+                  />
+                }
+              >
+                <Icon icon={Cancel01Icon} size={16} />
+              </DialogClose>
+            </div>
+          </div>
+
+          <div className="k-agy-body min-h-0 flex-1 overflow-y-auto">
+            <div className="kettu-sd__field">
+              <div className="k-agy-field-head">
+                <span className="k-agy-field-head__label">{t('agents.add.harness')}</span>
+              </div>
+              <SettingSelect
+                label={t('agents.add.harness')}
+                fullWidth
+                value={chosen?.harnessId ?? harness}
+                options={harnesses.map((h) => {
+                  const ver = harnessVersion(h)
+                  return {
+                    value: h.harnessId,
+                    label: h.harnessName,
+                    icon: <AgentMark agent={h.harnessId} size={16} />,
+                    meta: ver ? `v${ver}` : undefined,
+                    hint:
+                      h.harnessId === 'antigravity'
+                        ? t('agents.antigravity.harnessMenuHint')
+                        : MULTI_AGENT_HARNESSES.includes(h.harnessId)
+                          ? t('agents.add.harnessMultiHint')
+                          : undefined,
+                  }
+                })}
+                onChange={(next) => {
+                  setHarness(next)
+                  setPicked(null)
+                  setFolder('default')
+                  setAgyConfigMode('isolated')
+                  setAgySource('oauth')
+                  setFolderProbe(null)
+                  setPickedTokenFile(null)
+                  setError(null)
+                }}
+              />
+            </div>
+
+            {!useDefault && (
+              <div className="kettu-sd__field">
+                <div className="k-agy-field-head">
+                  <label htmlFor="agent-name">{t('agents.add.nameAndColor')}</label>
+                  <span className="k-agy-field-head__aux">{t('agents.add.nameAndColorHint')}</span>
+                </div>
+                <div className="k-agy-name-row">
+                  <input
+                    id="agent-name"
+                    value={name}
+                    autoFocus
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={t('agents.add.namePlaceholder')}
+                    aria-invalid={tooLong || undefined}
+                    className="ui-sg-input k-agy-input"
+                    onChange={(event) => setName(event.target.value)}
+                  />
+                  <RadioGroup
+                    aria-label={t('agents.color.name')}
+                    value={pickedColor}
+                    onValueChange={(next) => {
+                      if (isAgentColor(next)) {
+                        setPickedColor(next)
+                        setColorTouched(true)
+                      }
+                    }}
+                    className="k-agy-swatches"
+                  >
+                    {AGENT_COLORS.map((option) => (
+                      <RadioGroupItem
+                        key={option}
+                        value={option}
+                        aria-label={t(`agents.color.${option}`)}
+                        title={t(`agents.color.${option}`)}
+                        style={{ backgroundColor: `var(--agent-${option})` }}
+                        className="size-4 shadow-none data-checked:border-0 data-checked:shadow-[0_0_0_2px_var(--bg-surface),0_0_0_3.5px_var(--control-on)]"
+                      />
+                    ))}
+                  </RadioGroup>
+                </div>
+                {tooLong && (
+                  <span className="kettu-sd__error">
+                    {t('agents.add.nameTooLong', { count: AGENT_NAME_CHARS })}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {isAddedAgy ? (
+              <>
+                {agyTooOld && chosen?.isolation ? (
+                  <div className="k-agy-slot flex-col items-stretch gap-3" data-tone="warn">
+                    <div className="k-agy-slot__lead items-start">
+                      <span className="mt-0.5 text-warning">
+                        <Icon icon={Alert02Icon} size={15} />
+                      </span>
+                      <div className="k-agy-slot__text">
+                        <span className="k-agy-slot__title">
+                          {t('agents.antigravity.versionTooOldTitle', {
+                            version: chosen.version ?? '',
+                          })}
+                        </span>
+                        <span className="k-agy-slot__sub">
+                          {t('agents.antigravity.versionTooOld', {
+                            version: chosen.version ?? '',
+                            minVersion: chosen.isolation.minVersion,
+                          })}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex justify-end">
+                      <SetButton
+                        size="sm"
+                        variant="primary"
+                        onClick={() => {
+                          onOpenChange(false)
+                          openHarnessSettings(chosen.harnessId)
+                        }}
+                      >
+                        {t('agents.antigravity.updateHarnessButton')}
+                      </SetButton>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="kettu-sd__field">
+                      <div className="k-agy-field-head">
+                        <span className="k-agy-field-head__label">
+                          {t('agents.antigravity.configModeLabel')}
+                        </span>
+                        <span className="k-agy-field-head__aux">
+                          {t('agents.antigravity.configModeAux')}
+                        </span>
+                      </div>
+                      <div
+                        role="radiogroup"
+                        aria-label={t('agents.antigravity.configModeLabel')}
+                        className="k-agy-cards-2"
+                      >
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={agyConfigMode === 'isolated'}
+                          data-active={agyConfigMode === 'isolated' || undefined}
+                          className="k-agy-card"
+                          onClick={() => setAgyConfigMode('isolated')}
+                        >
+                          <span className="k-agy-card__top">
+                            <span className="k-agy-card__title">
+                              <Icon icon={Shield01Icon} size={14} />
+                              {t('agents.antigravity.configIsolatedTitle')}
+                            </span>
+                            <span className="k-agy-radio" aria-hidden="true" />
+                          </span>
+                          <span className="k-agy-card__desc">
+                            {t('agents.antigravity.configIsolatedHint')}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={agyConfigMode === 'shared'}
+                          data-active={agyConfigMode === 'shared' || undefined}
+                          className="k-agy-card"
+                          onClick={() => setAgyConfigMode('shared')}
+                        >
+                          <span className="k-agy-card__top">
+                            <span className="k-agy-card__title">
+                              <Icon icon={Link01Icon} size={14} />
+                              {t('agents.antigravity.configSharedTitle')}
+                            </span>
+                            <span className="k-agy-radio" aria-hidden="true" />
+                          </span>
+                          <span className="k-agy-card__desc">
+                            {t('agents.antigravity.configSharedHint')}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="kettu-sd__field">
+                      <div className="k-agy-field-head">
+                        <span className="k-agy-field-head__label">
+                          {t('agents.antigravity.storageLabel')}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {canUseDefault && (
+                            <button
+                              type="button"
+                              className="k-agy-link-btn"
+                              onClick={() => {
+                                setFolder('default')
+                                setPicked(null)
+                                setFolderProbe(null)
+                              }}
+                            >
+                              {t('agents.add.folderDefault')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="k-agy-link-btn"
+                            onClick={() => {
+                              if (selectedFolder === 'existing') {
+                                setFolder('new')
+                                setPicked(null)
+                                setFolderProbe(null)
+                              } else {
+                                void pick()
+                              }
+                            }}
+                          >
+                            {selectedFolder === 'existing'
+                              ? t('agents.antigravity.restoreAutoFolder')
+                              : t('agents.antigravity.switchExistingFolder')}
+                          </button>
+                        </div>
+                      </div>
+
+                      {selectedFolder === 'existing' && picked ? (
+                        <div
+                          className="k-agy-slot"
+                          data-tone={folderProbe?.usable ? 'ok' : undefined}
+                        >
+                          <div className="k-agy-slot__lead">
+                            {probingFolder ? (
+                              <Spin />
+                            ) : folderProbe?.usable ? (
+                              <Icon icon={CheckmarkCircle02Icon} size={15} />
+                            ) : (
+                              <Icon icon={FolderOpenIcon} size={15} />
+                            )}
+                            <div className="k-agy-slot__text">
+                              <span className="k-agy-slot__title">
+                                {probingFolder
+                                  ? t('agents.antigravity.folderProbing')
+                                  : folderProbe?.usable
+                                    ? folderProbe.email
+                                      ? t('agents.antigravity.folderHasToken', {
+                                          email: folderProbe.email,
+                                        })
+                                      : t('agents.antigravity.folderHasTokenUnknown')
+                                    : t('agents.antigravity.folderEmpty')}
+                              </span>
+                              <span className="k-agy-slot__sub k-mono">{picked}</span>
+                            </div>
+                          </div>
+                          <SetButton size="sm" onClick={() => void pick()}>
+                            {t('agents.antigravity.changeFolder')}
+                          </SetButton>
+                        </div>
+                      ) : (
+                        <div className="k-agy-slot">
+                          <div className="k-agy-slot__lead">
+                            <Icon icon={FolderOpenIcon} size={15} />
+                            <span className="k-agy-slot__title k-mono font-normal text-secondary">
+                              {agySlugPreview(name)}
+                            </span>
+                          </div>
+                          <span className="k-agy-tag">{t('agents.antigravity.autoManaged')}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {!existingHasUsableToken && (
+                      <div className="kettu-sd__field">
+                        <div className="k-agy-field-head">
+                          <span className="k-agy-field-head__label">
+                            {t('agents.antigravity.altSourcesLabel')}
+                          </span>
+                          <span className="k-agy-field-head__aux">
+                            {t(
+                              agySource === 'oauth'
+                                ? 'agents.antigravity.altSourcesDefaultHint'
+                                : 'agents.antigravity.altSourcesSelectedHint',
+                            )}
+                          </span>
+                        </div>
+                        <div className="k-agy-cards-2">
+                          <button
+                            type="button"
+                            aria-pressed={agySource === 'keychain'}
+                            data-active={agySource === 'keychain' || undefined}
+                            className="k-agy-card k-agy-card--compact"
+                            onClick={() => toggleAltSource('keychain')}
+                          >
+                            <span className="k-agy-card__top">
+                              <span className="k-agy-card__title">
+                                <Icon icon={Key01Icon} size={14} />
+                                {t('agents.antigravity.sourceKeychainShort')}
+                              </span>
+                              {probingKeychain ? (
+                                <Spin />
+                              ) : keychainProbe?.available ? (
+                                <span className="k-agy-tag" data-tone="ok">
+                                  {t('agents.antigravity.sourceAvailable')}
+                                </span>
+                              ) : keychainProbe && !keychainProbe.available ? (
+                                <span className="k-agy-tag" data-tone="warn">
+                                  {t('agents.antigravity.sourceUnavailable')}
+                                </span>
+                              ) : null}
+                            </span>
+                            <span className="k-agy-card__desc">
+                              {probingKeychain
+                                ? t('agents.antigravity.sourceKeychainProbing')
+                                : keychainProbe?.available
+                                  ? t('agents.antigravity.sourceKeychainCardEmail', {
+                                      email: keychainProbe.email ?? chosen?.harnessName ?? '',
+                                    })
+                                  : keychainProbe && !keychainProbe.available
+                                    ? t('agents.antigravity.sourceKeychainMissing')
+                                    : t('agents.antigravity.sourceKeychainHint')}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            aria-pressed={agySource === 'file'}
+                            data-active={agySource === 'file' || undefined}
+                            className="k-agy-card k-agy-card--compact"
+                            onClick={() => toggleAltSource('file')}
+                          >
+                            <span className="k-agy-card__top">
+                              <span className="k-agy-card__title">
+                                <Icon icon={Upload01Icon} size={14} />
+                                {t('agents.antigravity.sourceFileTitle')}
+                              </span>
+                              {pickedTokenFile && agySource === 'file' && (
+                                <span className="k-agy-tag" data-tone="ok">
+                                  {t('agents.antigravity.sourcePicked')}
+                                </span>
+                              )}
+                            </span>
+                            <span className="k-agy-card__desc">
+                              {pickedTokenFile && agySource === 'file'
+                                ? pickedTokenFile.name
+                                : t('agents.antigravity.sourceFileHint')}
+                            </span>
+                          </button>
+                        </div>
+                        {agySource === 'file' && pickedTokenFile && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              className="k-agy-link-btn"
+                              onClick={() => void pickTokenFile()}
+                            >
+                              {t('agents.antigravity.chooseAnotherTokenFile')}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </>
+            ) : (
+              <SettingsField label={t('agents.add.folder')}>
+                <RadioGroup
+                  aria-label={t('agents.add.folder')}
+                  value={selectedFolder}
+                  onValueChange={(next) => setFolder(next as typeof folder)}
+                  className="kettu-sd__choices"
+                >
+                  {canUseDefault && (
+                    <Choice
+                      value="default"
+                      checked={useDefault}
+                      title={t('agents.add.folderDefault')}
+                      description={t('agents.add.folderDefaultHint', {
+                        name: chosen?.harnessName ?? '',
+                      })}
+                    />
+                  )}
+                  {multiple && (
+                    <>
+                      <Choice
+                        value="new"
+                        checked={selectedFolder === 'new'}
+                        title={t('agents.add.folderNew')}
+                        description={t('agents.add.folderNewHint')}
+                      />
+                      <Choice
+                        value="existing"
+                        checked={selectedFolder === 'existing'}
+                        title={t('agents.add.folderExisting')}
+                        description={t('agents.add.folderExistingHint')}
+                        extra={
+                          selectedFolder === 'existing' && (
+                            <span className="k-end k-shrink">
+                              {picked && <PathText path={picked} />}
+                              <SetButton
+                                icon={<Icon icon={FolderOpenIcon} size={14} />}
+                                onClick={() => void pick()}
+                              >
+                                {t('agents.add.choose')}
+                              </SetButton>
+                            </span>
+                          )
+                        }
+                      />
+                    </>
+                  )}
+                </RadioGroup>
+              </SettingsField>
+            )}
+
+            {keyOnly && (
+              <SettingsField label={t('agents.add.site')} hint={t('agents.add.siteHint')}>
+                <SettingSelect
+                  label={t('agents.add.site')}
+                  fullWidth
+                  value={site}
+                  options={CODEBUDDY_SITES.map((value) => ({
+                    value,
+                    label: t(`agents.codebuddy.site.${value}`),
+                  }))}
+                  onChange={setSite}
+                />
+              </SettingsField>
+            )}
+
+            {!useDefault && (takesKey || keyOnly) && (
+              <SettingsField
+                label={t('agents.add.login')}
+                hint={keyOnly && t('agents.keyOnly.note', { name: chosen?.harnessName ?? '' })}
+              >
+                <RadioGroup
+                  aria-label={t('agents.add.login')}
+                  value={loginMode}
+                  onValueChange={(next) => {
+                    if (next !== loginMode) setKey({ baseUrl: '', key: '', model: '' })
+                    setLogin(next as Login)
+                    if (next === 'third-party') setFolder('new')
+                  }}
+                  className="kettu-sd__choices"
+                >
+                  {!keyOnly && (
+                    <Choice
+                      value="terminal"
+                      checked={loginMode === 'terminal'}
+                      title={t('agents.add.loginTerminal')}
+                      description={t('agents.add.loginTerminalHint', {
+                        name: chosen?.harnessName ?? '',
+                      })}
+                    />
+                  )}
+                  <Choice
+                    value="api-key"
+                    checked={loginMode === 'api-key'}
+                    title={t('agents.add.loginKey')}
+                    description={t(
+                      providers
+                        ? 'agents.add.loginKeyHint'
+                        : chosen?.harnessId === 'antigravity'
+                          ? 'agents.add.loginKeyHintGemini'
+                          : chosen?.harnessId === 'deepseek'
+                            ? 'agents.add.loginKeyHintDeepSeek'
+                            : chosen?.harnessId === 'codebuddy'
+                              ? 'agents.add.loginKeyHintCodebuddy'
+                              : chosen?.harnessId === 'glm'
+                                ? 'agents.add.loginKeyHintGlm'
+                                : 'agents.add.loginKeyHintOpenAi',
+                    )}
+                    extra={
+                      loginMode === 'api-key' &&
+                      chosen && (
+                        <ProviderApiKeyFields
+                          status={{
+                            ...chosen,
+                            apiKey: chosen.apiKey ? { ...chosen.apiKey, authMode: 'api' } : null,
+                          }}
+                          value={key}
+                          onChange={setKey}
+                        />
+                      )
+                    }
+                  />
+                  {chosen?.harnessId === 'deepseek' && (
+                    <Choice
+                      value="third-party"
+                      checked={customDsh}
+                      title={t('agents.key.thirdPartyApi')}
+                      description={t('agents.key.thirdPartyApiHint')}
+                      extra={
+                        customDsh && (
+                          <ProviderApiKeyFields
+                            status={{
+                              ...chosen,
+                              isDefault: false,
+                              apiKey: chosen.apiKey
+                                ? { ...chosen.apiKey, authMode: 'custom', providers: true }
+                                : null,
+                            }}
+                            value={key}
+                            onChange={setKey}
+                          />
+                        )
+                      }
+                    />
+                  )}
+                </RadioGroup>
+              </SettingsField>
+            )}
+
+            {error && <p className="kettu-sd__error">{error}</p>}
+          </div>
+
+          <div className="k-agy-foot">
+            <div className="k-agy-foot__meta">
+              {isAddedAgy && (
+                <>
+                  <Icon icon={SquareLock02Icon} size={13} />
+                  <span>{t('agents.antigravity.addFooterGuarantee')}</span>
+                </>
+              )}
+            </div>
+            <div className="k-agy-foot__actions">
+              <DialogClose render={<SetButton size="md" variant="secondary" />}>
+                {t('common:actions.cancel')}
+              </DialogClose>
+              <SetButton
+                size="md"
+                variant="primary"
+                type="submit"
+                loading={busy}
+                disabled={!valid && !busy}
+              >
+                {submitLabel}
+              </SetButton>
+            </div>
+          </div>
+        </form>
+      </SettingsDialogContent>
+    </Dialog>
+  )
+}
+
+/** An agent's own page: its account, API key, usage and configuration. */
+export function AgentPage({ agentId }: { agentId: AgentId }) {
+  const { useAgentsStore } = useHostScope()
+  const status = useAgentsStore((s) => s.byId[agentId])
+  if (!status) return <AgentPageHeader status={null} />
+  return <AgentPageBody key={status.id} status={status} />
+}
+
+/** The page's header, without an agent once it is gone from the list. */
+function AgentPageHeader({ status, actions }: { status: AgentStatus | null; actions?: ReactNode }) {
+  const { t } = useTranslation('settings')
+  const dot = useScopedDot(status ?? null)
+  const hasOthers = useHasOtherAgents(status)
+  const named = status?.account?.kind === 'none' ? '' : (status?.account?.label ?? '')
+  // An agent named after its harness, with no account to name and no badge, adds no line.
+  const subtitle =
+    !!status && (status.name !== status.harnessName || !!named || !status.isDefault || hasOthers)
+  return (
+    <ItemPageHeader
+      back={t('sections.agents')}
+      onBack={() => openAgentSettings(null)}
+      item={status?.id ?? 'agent'}
+      icon={status && <AgentTile agent={status.id} size={42} dot={dot} />}
+      title={status?.name ?? null}
+      subtitle={status && subtitle && <AgentSubtitle status={status} />}
+      actions={actions}
+    >
+      {status && <AgentPageLine status={status} />}
+    </ItemPageHeader>
+  )
+}
+
+/** Beside the mark: the harness and how the agent signs in, and renaming an added agent. */
+function AgentSubtitle({ status }: { status: AgentStatus }) {
+  const { t } = useTranslation('settings')
+  const hasOthers = useHasOtherAgents(status)
+  const [renaming, setRenaming] = useState(false)
+  const account = status.account?.kind === 'none' ? null : status.account
+  return (
+    <>
+      {/* As tall as the rename button, whether or not it shows. */}
+      <span className="k-name k-tall">
+        {[status.name === status.harnessName ? '' : status.harnessName, account?.label ?? '']
+          .filter(Boolean)
+          .join(' · ')}
+      </span>
+      {status.isDefault ? (
+        hasOthers && <Pill>{t('agents.default')}</Pill>
+      ) : (
+        <>
+          <IconAction
+            label={t('agents.rename.button')}
+            icon={Edit02Icon}
+            onClick={() => setRenaming(true)}
+          />
+          <RenameDialog status={status} open={renaming} onOpenChange={setRenaming} />
+        </>
+      )}
+    </>
+  )
+}
+
+/** The line under it: the agent's state and the harness it runs on. */
+function AgentPageLine({ status }: { status: AgentStatus }) {
+  const { t } = useTranslation(['settings', 'agents'])
+  const ready = readiness(status).kind === 'ready'
+  const version = harnessVersion(status)
+  const copy = programCopy(status)
+  const harness = [
+    t('agents.onHarness', {
+      harness: version ? `${status.harnessName} ${version}` : status.harnessName,
+    }),
+    copy,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  if (status.disabled) {
+    return (
+      <>
+        <span aria-hidden className="k-dot" />
+        <span className="k-name">
+          {t('agents.turnedOff')} · {harness}
+        </span>
+      </>
+    )
+  }
+  return ready ? (
+    <>
+      <span aria-hidden className="k-dot" data-tone="ok" />
+      <span className="k-name">
+        {t('agents:state.ready')} · {harness}
+      </span>
+    </>
+  ) : (
+    <>
+      <AgentStateLine status={status} />
+      <span className="k-name">· {harness}</span>
+    </>
+  )
+}
+
+function AgentEnvKeyRow({
+  agentId,
+  agentName,
+  variable,
+}: {
+  agentId: AgentId
+  agentName: string
+  variable: { name: string; optional: boolean; set: boolean }
+}) {
+  const { t } = useTranslation(['settings', 'common'])
+  const { api } = useHostScope()
+  const [value, setValue] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const save = async (next: string | null): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      await api.setAgentEnv(agentId, variable.name, next)
+      setValue('')
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <RowFrame
+      text={
+        <RowText
+          name={variable.name}
+          description={variable.set ? t('agents.key.envSet', { name: agentName }) : ''}
+        />
+      }
+    >
+      <ControlError error={error} />
+      <SetInput
+        type="password"
+        value={value}
+        autoComplete="off"
+        spellCheck={false}
+        aria-label={variable.name}
+        placeholder={variable.name}
+        className="k-mono"
+        onChange={(event) => setValue(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.nativeEvent.isComposing && value.trim() && !busy) {
+            void save(value)
+          }
+        }}
+      />
+      <SetButton loading={busy} disabled={busy || !value.trim()} onClick={() => void save(value)}>
+        {t('agents.key.save')}
+      </SetButton>
+      {variable.set && (
+        <SetButton variant="ghost" disabled={busy} onClick={() => void save(null)}>
+          {t('agents.key.clear')}
+        </SetButton>
+      )}
+    </RowFrame>
+  )
+}
+
+/** When the subscription sign-in ends; nothing for an agent that reports no end. */
+function SignInEndRow({ status }: { status: AgentStatus }) {
+  const { t } = useTranslation('settings')
+  const now = useNow()
+  const end = agentSignInEnd(status, now)
+  if (!end) return null
+  return (
+    <RowFrame text={<RowText name={t('agents.signInEnds.name')} />}>
+      <span
+        className="k-fact"
+        data-wide=""
+        data-tone={end.phase === 'ended' ? 'warning' : undefined}
+        data-selectable=""
+      >
+        {signInEndValue(end, now)}
+      </span>
+    </RowFrame>
+  )
+}
+
+function AgentPageBody({ status }: { status: AgentStatus }) {
+  const { hostId, request } = useHostScope()
+  const { t } = useTranslation(['settings', 'common'])
+  const [act, busy, error] = useAction()
+  const r = readiness(status)
+  const reading = useAgentReads(status, { force: status.signIn === 'required' })
+  const refreshAccount = useRefresh()
+  const [accountError, setAccountError] = useState<string | null>(null)
+  const [signingOut, setSigningOut] = useState(false)
+  const isAntigravity = status.harnessId === 'antigravity'
+  const [agyLoginOpen, setAgyLoginOpen] = useState(
+    () => isAntigravity && consumePendingAgyLogin(status.id),
+  )
+  useAgentOptionsRead(status, { paused: agyLoginOpen })
+  const signOut = () => act(() => request('agents.logout', { agentId: status.id }))
+  const running = status.state === 'ready'
+  const providerMode = status.providers !== undefined
+  const modelProviderMode = status.modelProviders !== undefined
+  // A DeepSeek account is billed by use like an API key, with no plan limits.
+  const dshAccount = status.harnessId === 'deepseek' && status.account?.kind === 'account'
+  const terminalSignIn = status.authMethods.find((m) => m.type === 'terminal' && m.command)
+  // Only what the agent reported: the group goes when none of its rows has anything to show.
+  const accountLabel = status.account?.kind === 'none' ? '' : (status.account?.label ?? '')
+  const hasAccountRows =
+    !!accountLabel ||
+    !!status.account?.email ||
+    !!status.apiKey ||
+    !!status.isolation ||
+    status.authMethods.some((m) => m.type === 'env' && (m.envVars?.length ?? 0) > 0) ||
+    (!!terminalSignIn && hostId === null) ||
+    (status.canLogout && status.signIn === 'signed-in')
+  const signInPage = useSignInPage(hostId, status.id)
+
+  const actions = (
+    <>
+      {r.kind === 'failed' && (
+        <SetButton
+          loading={busy}
+          icon={<Icon icon={RefreshIcon} size={14} />}
+          onClick={() => act(() => request('agents.retry', { agentId: status.id }))}
+        >
+          {t('common:actions.retry')}
+        </SetButton>
+      )}
+      {r.kind === 'missing' && r.problem.fix && (
+        <ProblemFixButton status={status} fix={r.problem.fix} />
+      )}
+    </>
+  )
+
+  return (
+    <div>
+      <AgentPageHeader status={status} actions={actions} />
+
+      <div>
+        <EnableGroup status={status} />
+        {(r.kind === 'failed' || r.kind === 'missing') && (
+          <p
+            className={r.kind === 'failed' ? 'ui-sg-hint k-error' : 'ui-sg-hint'}
+            data-wrap=""
+            data-selectable=""
+          >
+            <WithCode text={r.message} />{' '}
+            {r.kind === 'missing' && (
+              <button
+                type="button"
+                onClick={() => openHarnessSettings(status.harnessId)}
+                className="k-link"
+              >
+                {t('agents.openHarness', { harness: status.harnessName })}
+              </button>
+            )}
+          </p>
+        )}
+        {status.movedAccounts?.refused && <MovedAccountsNotice status={status} />}
+        {signsInWithKeyOnly(status.id) && (
+          <p className="ui-sg-hint" data-wrap="">
+            {t('agents.keyOnly.note', { name: status.harnessName })}
+          </p>
+        )}
+        {!providerMode &&
+          r.kind === 'sign-in' &&
+          (status.authMethods.length > 0 || isAntigravity) && (
+            <div>
+              <SignInNotice
+                status={status}
+                busy={busy}
+                page={signInPage}
+                remote={isWeb || hostId !== null}
+                {...(hostId === null && {
+                  onTerminal: (command: string) => signInTerminal(status, command),
+                })}
+                {...(isAntigravity && {
+                  onAgyLogin: () => setAgyLoginOpen(true),
+                })}
+                onAuthenticate={(methodId) => act(() => signInAgent(hostId, status.id, methodId))}
+                onCancel={() => act(() => cancelAgentSignIn(hostId, status.id))}
+              />
+            </div>
+          )}
+        {error && (
+          <p className="ui-sg-hint k-error" data-wrap="">
+            {error}
+          </p>
+        )}
+
+        {providerMode ? (
+          <AgentProviders
+            status={status}
+            reading={reading}
+            running={running}
+            onSignIn={(command) => signInTerminal(status, command)}
+          />
+        ) : modelProviderMode ? (
+          <ModelProviders
+            status={status}
+            reading={reading}
+            onSignIn={hostId === null ? (command) => signInTerminal(status, command) : null}
+          />
+        ) : hasAccountRows ? (
+          <section className="k-group" aria-label={t('agents.account')}>
+            <GroupLabel
+              group={{
+                id: 'account',
+                label: t('agents.account'),
+                actions: status.capabilities.account ? (
+                  <IconAction
+                    label={t('agents.refreshAccount')}
+                    icon={RefreshIcon}
+                    busy={refreshAccount.phase === 'turning'}
+                    onClick={() => {
+                      setAccountError(null)
+                      void refreshAccount
+                        .run(() =>
+                          request('agents.refreshAccount', { agentId: status.id, force: true }),
+                        )
+                        .catch((e: unknown) => setAccountError(errorMessage(e)))
+                    }}
+                  />
+                ) : undefined,
+              }}
+            />
+            {accountError && (
+              <p className="ui-sg-hint k-error" data-wrap="">
+                {accountError}
+              </p>
+            )}
+            {/* A balance read that failed before any balance was shown, as an expired sign-in. */}
+            {!status.disabled &&
+              status.balance?.state === 'error' &&
+              status.balance.balances.length === 0 &&
+              status.balance.error && (
+                <p className="ui-sg-hint k-error" data-wrap="">
+                  {status.balance.error}
+                </p>
+              )}
+            <RowGroup>
+              {/* A subscription's label is its plan; the other kinds, and a DeepSeek account,
+                  which has none, name how the agent signs in. */}
+              {accountLabel && (
+                <Fact
+                  name={t(
+                    status.account?.kind === 'account' && !dshAccount
+                      ? 'agents.plan'
+                      : 'agents.loginMethod',
+                  )}
+                >
+                  {accountLabel}
+                </Fact>
+              )}
+              {status.account?.email && (
+                <Fact name={t('agents.email')}>{status.account.email}</Fact>
+              )}
+              {status.isolation && (
+                <RowFrame
+                  text={
+                    <RowText
+                      name={t('agents.antigravity.isolationRow')}
+                      description={t(
+                        status.isolation.mode === 'file'
+                          ? 'agents.antigravity.isolationFileHint'
+                          : 'agents.antigravity.isolationKeychainHint',
+                      )}
+                    />
+                  }
+                >
+                  <span
+                    className="k-agy-tag"
+                    data-tone={status.isolation.mode === 'file' ? 'ok' : undefined}
+                  >
+                    {status.isolation.mode === 'file' && <Icon icon={SquareLock02Icon} size={11} />}
+                    {t(
+                      status.isolation.mode === 'file'
+                        ? 'agents.antigravity.isolationBadgeFile'
+                        : 'agents.antigravity.isolationBadgeKeychain',
+                    )}
+                  </span>
+                </RowFrame>
+              )}
+              {status.apiKey && <ApiKeyRow status={status} />}
+              {status.authMethods
+                .filter((method) => method.type === 'env')
+                .flatMap((method) =>
+                  (method.envVars ?? []).map((variable) => (
+                    <AgentEnvKeyRow
+                      key={`${method.id}:${variable.name}`}
+                      agentId={status.id}
+                      agentName={status.name}
+                      variable={variable}
+                    />
+                  )),
+                )}
+              <SignInEndRow status={status} />
+              {(isAntigravity ||
+                (terminalSignIn && hostId === null) ||
+                (status.canLogout && status.signIn === 'signed-in')) && (
+                <RowFrame
+                  text={
+                    <RowText
+                      name={t('agents.signInRow')}
+                      description={
+                        isAntigravity
+                          ? t(
+                              status.isolation?.mode === 'file'
+                                ? 'agents.antigravity.signInHintFile'
+                                : 'agents.antigravity.signInHintKeychain',
+                            )
+                          : t('agents.signInRowHint')
+                      }
+                    />
+                  }
+                >
+                  {status.canLogout && status.signIn === 'signed-in' && !status.disabled && (
+                    <SetButton
+                      variant="destructive"
+                      disabled={busy}
+                      onClick={() => (status.sharesSignIn ? setSigningOut(true) : signOut())}
+                    >
+                      {t('agents.signOut')}
+                    </SetButton>
+                  )}
+                  {isAntigravity ? (
+                    <SetButton
+                      variant={status.signIn === 'required' ? 'primary' : 'secondary'}
+                      disabled={
+                        busy ||
+                        status.disabled ||
+                        (!status.isDefault && !!status.isolation && !status.isolation.supported)
+                      }
+                      onClick={() => setAgyLoginOpen(true)}
+                    >
+                      {t(
+                        status.signIn === 'signed-in'
+                          ? 'agents.antigravity.switchAccountButton'
+                          : 'agents.antigravity.signInButton',
+                      )}
+                    </SetButton>
+                  ) : (
+                    terminalSignIn?.command &&
+                    hostId === null && (
+                      <SetButton
+                        icon={<Icon icon={ComputerTerminal01Icon} size={14} />}
+                        onClick={() => signInTerminal(status, terminalSignIn.command!)}
+                      >
+                        {t('agents.signInAgain')}
+                      </SetButton>
+                    )
+                  )}
+                </RowFrame>
+              )}
+            </RowGroup>
+          </section>
+        ) : null}
+
+        {status.balance && !status.disabled && (
+          <ProviderBalances
+            providers={[
+              {
+                id: status.harnessId,
+                name: VENDORS[status.harnessId] ?? status.harnessName,
+                methods: [],
+                accounts: [],
+                loginCommand: '',
+                usage: status.balance,
+              },
+            ]}
+          />
+        )}
+
+        {/* Spending is a usage statistic, shown on the Usage page; what is billed by use, as an
+            API key, a provider or a DeepSeek account, has no plan limits to show here. */}
+        {status.disabled ||
+        providerMode ||
+        modelProviderMode ||
+        status.account?.kind === 'api_key' ||
+        dshAccount ? null : (
+          <UsageGroup status={status} reading={reading} running={running} />
+        )}
+
+        <FavoriteModelsGroup key={status.id} status={status} />
+
+        <ConfigurationGroup status={status} />
+
+        <AgentCapabilitiesGroup status={status} />
+
+        <DangerGroup status={status} />
+      </div>
+      {isAntigravity && (
+        <AntigravityLoginDialog
+          status={status}
+          open={agyLoginOpen}
+          onOpenChange={setAgyLoginOpen}
+        />
+      )}
+      {/* Signing out of an agent that shares its sign-in signs its vendor's own apps out too. */}
+      <AlertDialog open={signingOut} onOpenChange={setSigningOut}>
+        <AlertDialogContent className={CONFIRM}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t('agents.signOutShared.title', { name: status.name })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t('agents.signOutShared.body', { name: status.name })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                setSigningOut(false)
+                signOut()
+              }}
+            >
+              {t('agents.signOutShared.confirm')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  )
+}
+
+/** Turns the agent off and on: off, it never starts and nothing offers it, and nothing is lost. */
+function EnableGroup({ status }: { status: AgentStatus }) {
+  const { hostId, useSettingsStore } = useHostScope()
+  const { t } = useTranslation(['settings', 'common'])
+  const [apply, error] = useApply()
+  const [confirming, setConfirming] = useState(false)
+  const stored = useSettingsStore((s) => s.settings.disabledAgents)
+  const running = useSessionsStore(
+    (s) =>
+      Object.values(s.byId).filter(
+        (session) =>
+          hostOfSession(session) === hostId &&
+          session.agentId === status.id &&
+          (session.status === 'running' || session.status === 'awaiting_permission'),
+      ).length,
+  )
+  // An older host reports nothing about it and takes no such setting.
+  if (status.disabled === undefined) return null
+  const off = stored ? stored.includes(status.id) : status.disabled
+  const set = (disabled: boolean) => {
+    const others = (stored ?? []).filter((id) => id !== status.id)
+    apply({ disabledAgents: disabled ? [...others, status.id] : others })
+  }
+  return (
+    <section className="k-group">
+      <RowGroup>
+        <RowShell id="enabled">
+          <RowLine
+            text={
+              <RowText
+                name={entryText('agents.enabled').name}
+                description={t(off ? 'agents.enable.off' : 'agents.enable.on')}
+              />
+            }
+          >
+            <SettingSwitch
+              label={t('agents.enable.switch', { name: status.name })}
+              checked={!off}
+              onChange={(on) => (on || running === 0 ? set(!on) : setConfirming(true))}
+            />
+          </RowLine>
+          {error && (
+            <p role="status" className="k-row-note k-error" data-wrap="">
+              {error}
+            </p>
+          )}
+        </RowShell>
+      </RowGroup>
+      <AlertDialog open={confirming} onOpenChange={setConfirming}>
+        <AlertDialogContent className={CONFIRM}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t('agents.enable.confirmTitle', { name: status.name })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t('agents.enable.confirmBody', { count: running })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                setConfirming(false)
+                set(true)
+              }}
+            >
+              {t('agents.enable.confirm')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </section>
+  )
+}
+
+/** Whether Kettu handed the harness a key, and setting, replacing or clearing it. */
+function ApiKeyRow({ status }: { status: AgentStatus }) {
+  const { api, request } = useHostScope()
+  const { t } = useTranslation('settings')
+  const [open, setOpen] = useState(false)
+  const [act, busy, error] = useAction()
+  const set = !!status.apiKey?.set
+  return (
+    <>
+      <AuthModeRow status={status} />
+      <RowFrame
+        id="api-key"
+        text={
+          <RowText
+            name={t('agents.key.row')}
+            description={
+              set
+                ? t('agents.key.set', { name: status.harnessName })
+                : t(
+                    status.apiKey?.providers
+                      ? 'agents.key.notSet'
+                      : status.harnessId === 'deepseek'
+                        ? 'agents.key.notSetDeepSeek'
+                        : status.harnessId === 'codebuddy'
+                          ? 'agents.key.notSetCodebuddy'
+                          : status.harnessId === 'glm'
+                            ? 'agents.key.notSetGlm'
+                            : 'agents.key.notSetOpenAi',
+                  )
+            }
+          />
+        }
+      >
+        <ControlError error={error} />
+        <SetButton onClick={() => setOpen(true)}>
+          {t(set ? 'agents.key.replace' : 'agents.key.setButton')}
+        </SetButton>
+        {set && (
+          <SetButton
+            variant="ghost"
+            disabled={busy}
+            onClick={() =>
+              act(async () => {
+                if (status.apiKey?.authMode === 'api') {
+                  await api.setAgentEnv(status.id, AUTH_MODE_ENV, 'account')
+                }
+                if (status.apiKey?.managed) {
+                  await api.setAgentEnv(status.id, MANAGED_PROVIDER_ENV, null)
+                } else {
+                  await request('agents.clearApiKey', { agentId: status.id })
+                }
+              })
+            }
+          >
+            {t('agents.key.clear')}
+          </SetButton>
+        )}
+        <ApiKeyDialog status={status} open={open} onOpenChange={setOpen} />
+      </RowFrame>
+    </>
+  )
+}
+
+function ApiKeyDialog({
+  status,
+  open,
+  onOpenChange,
+}: {
+  status: AgentStatus
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const { api, hostId, request } = useHostScope()
+  const { t } = useTranslation(['settings', 'common'])
+  const [value, setValue] = useState<KeyValue>({ baseUrl: '', key: '', model: '' })
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const close = (): void => {
+    onOpenChange(false)
+    setValue({ baseUrl: '', key: '', model: '' })
+    setError(null)
+    setBusy(false)
+  }
+  const submit = async (event: FormEvent): Promise<void> => {
+    event.preventDefault()
+    if (!value.key.trim() || busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      await saveProviderKey(request, api, status, value, (k, opts) =>
+        String(t(k as never, opts as never)),
+      )
+      clearFirstRead(hostId, status.id)
+      void readFirstOptions(hostId, status.id, true)
+      close()
+    } catch (e) {
+      setError(errorMessage(e))
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
+      <SettingsDialogContent>
+        <form className="contents" onSubmit={(event) => void submit(event)}>
+          <SettingsDialogHeader title={t('agents.key.title', { name: status.name })}>
+            {status.isDefault &&
+              (status.cli?.command
+                ? t('agents.key.defaultWarning', {
+                    name: status.harnessName,
+                    command: status.cli.command,
+                  })
+                : t('agents.key.defaultWarningShared', { name: status.harnessName }))}
+          </SettingsDialogHeader>
+          <SettingsDialogBody>
+            <ProviderApiKeyFields status={status} value={value} onChange={setValue} />
+            {error && <p className="kettu-sd__error">{error}</p>}
+          </SettingsDialogBody>
+          <SettingsDialogFooter>
+            <DialogClose render={<SetButton size="md" variant="ghost" />}>
+              {t('common:actions.cancel')}
+            </DialogClose>
+            <SetButton
+              size="md"
+              variant="primary"
+              type="submit"
+              loading={busy}
+              disabled={!value.key.trim() && !busy}
+            >
+              {t('agents.key.save')}
+            </SetButton>
+          </SettingsDialogFooter>
+        </form>
+      </SettingsDialogContent>
+    </Dialog>
+  )
+}
+
+/** Where the agent reads its configuration, and the harness it runs on. */
+function ConfigurationGroup({ status }: { status: AgentStatus }) {
+  const { hostId, useAgentsStore } = useHostScope()
+  const { t } = useTranslation('settings')
+  const details = useAgentsStore((s) => s.details[status.id])
+  const version = harnessVersion(status)
+  return (
+    <section className="k-group" aria-label={t('agents.configuration')}>
+      <GroupLabel group={{ id: 'configuration', label: t('agents.configuration') }} />
+      <RowGroup>
+        <RowFrame text={<RowText name={t('agents.harness')} />}>
+          <span className="k-fact">
+            {version ? `${status.harnessName} ${version}` : status.harnessName}
+          </span>
+          <SetButton variant="ghost" onClick={() => openHarnessSettings(status.harnessId)}>
+            {t('agents.openHarnessButton')}
+          </SetButton>
+        </RowFrame>
+        {takesStartMode(status.id) && (
+          <StartModeRow key={`start-mode-${status.id}`} status={status} />
+        )}
+        {takesAutoCompact(status.id) && (
+          <AutoCompactRows key={`auto-compact-${status.id}`} status={status} />
+        )}
+        {takesClaudeSettings(status.id) && (
+          <ClaudeSettingsRows key={`claude-settings-${status.id}`} status={status} />
+        )}
+        {takesCodebuddySettings(status.id) && (
+          <CodebuddySettingsRows key={`codebuddy-settings-${status.id}`} status={status} />
+        )}
+        {!status.isDefault && status.harnessId === 'antigravity' && status.isolation && (
+          <AntigravityIsolationRows key={`agy-isolation-${status.id}`} status={status} />
+        )}
+        {/* The Marketplace shows this computer's servers only. */}
+        {hostId === null && (
+          <RowFrame
+            id="mcp-servers"
+            text={
+              <RowText
+                name={t('agents.mcpServers.name')}
+                description={t('agents.mcpServers.description')}
+              />
+            }
+          >
+            <SetButton variant="ghost" onClick={() => openMarketplace({ tab: 'installed' })}>
+              {t('agents.mcpServers.open')}
+            </SetButton>
+          </RowFrame>
+        )}
+        {hostId === null && <AgentTerminalRow agentId={status.id} />}
+        {details?.config.map((item) => (
+          <PlaceRow
+            key={item.id}
+            name={t(`agents.config.${item.id}`)}
+            item={item}
+            note={item.id === 'folder' && status.configDir?.created && t('agents.createdByKettu')}
+          />
+        ))}
+        {details && details.config.length === 0 && (
+          <RowShell>
+            <p className="ui-ss-empty">{t('agents.noConfig')}</p>
+          </RowShell>
+        )}
+      </RowGroup>
+    </section>
+  )
+}
+
+/** Per-account config isolation toggle and isolated external terminal command for Antigravity. */
+function AntigravityIsolationRows({ status }: { status: AgentStatus }) {
+  const { api, hostId } = useHostScope()
+  const { t } = useTranslation('settings')
+  const [act, busy, error] = useAction()
+  const isolation = status.isolation
+  if (!isolation) return null
+  const mode: AgyConfigMode = isolation.sharedConfig ? 'shared' : 'isolated'
+  return (
+    <>
+      <RowShell>
+        <RowLine
+          text={
+            <RowText
+              name={t('agents.antigravity.configModeRow')}
+              description={t(
+                mode === 'shared'
+                  ? 'agents.antigravity.configSharedHint'
+                  : 'agents.antigravity.configIsolatedHint',
+              )}
+            />
+          }
+        >
+          <Segmented<AgyConfigMode>
+            size="md"
+            className="k-agy-seg"
+            label={t('agents.antigravity.configModeRow')}
+            value={mode}
+            disabled={busy}
+            options={[
+              {
+                value: 'isolated',
+                label: t('agents.antigravity.configIsolatedShort'),
+                icon: <Icon icon={Shield01Icon} size={13} />,
+              },
+              {
+                value: 'shared',
+                label: t('agents.antigravity.configSharedShort'),
+                icon: <Icon icon={Link01Icon} size={13} />,
+              },
+            ]}
+            onChange={(next) =>
+              act(() => api.settings.setAgentSharedConfig(status.id, next === 'shared'))
+            }
+          />
+        </RowLine>
+        {error && (
+          <p role="status" className="k-row-note k-error" data-wrap="">
+            {error}
+          </p>
+        )}
+      </RowShell>
+      {isolation.terminalCommand && (
+        <RowShell>
+          <div className="k-block">
+            <RowLine
+              text={
+                <RowText
+                  name={t('agents.antigravity.terminalRow')}
+                  description={t('agents.antigravity.terminalRowHint')}
+                />
+              }
+            >
+              {hostId === null && (
+                <SetButton
+                  size="sm"
+                  icon={<Icon icon={ComputerTerminal01Icon} size={13} />}
+                  onClick={() => signInTerminal(status, isolation.terminalCommand!)}
+                >
+                  {t('agents.antigravity.openTerminalButton')}
+                </SetButton>
+              )}
+            </RowLine>
+            <CommandLine command={isolation.terminalCommand} />
+          </div>
+        </RowShell>
+      )}
+    </>
+  )
+}
+
+/** The permission mode the agent's new sessions start in, for the agents that take one. */
+function StartModeRow({ status }: { status: AgentStatus }) {
+  const { hostId, useSettingsStore } = useHostScope()
+  const { t } = useTranslation('settings')
+  const entry = useAgentOptionsStore((s) => optionsOn(s, hostId)[status.id])
+  const loaded = useAgentOptionsStore((s) => optionsLoaded(s, hostId))
+  const loadFailed = useAgentOptionsStore((s) => hostId === null && s.error !== null)
+  // An older host sends no start modes.
+  const stored = useSettingsStore((s) => s.settings.startModes?.[status.id])
+  const [hostFailed, setHostFailed] = useState(false)
+  const [apply, error] = useApply()
+  // Another host's options are read when a connection to it opens; Settings may come before.
+  useEffect(() => {
+    if (hostId === null || loaded) return
+    readHostAgentOptions(hostId).catch(() => setHostFailed(true))
+  }, [hostId, loaded])
+  const view = startModeView({
+    agentId: status.id,
+    entry,
+    loaded,
+    failed: loadFailed || hostFailed,
+    stored,
+  })
+  const note =
+    error ??
+    (view.state === 'unused'
+      ? t('agents.startMode.unused')
+      : view.state === 'failed'
+        ? t('agents.startMode.readFailed')
+        : null)
+  const { name, description } = entryText('agents.start-mode')
+  return (
+    <RowShell id="start-mode">
+      <RowLine text={<RowText name={name} description={description} />}>
+        {view.state === 'loading' ? (
+          <Skel width={210} className="k-skel--field" />
+        ) : (
+          <SettingSelect
+            label={name}
+            value={view.value}
+            disabled={view.state !== 'ready'}
+            options={[
+              {
+                value: FOLLOW_AGENT,
+                label: t(
+                  `agents.startMode.follow.${status.harnessId === 'codex' || status.harnessId === 'deepseek' || status.harnessId === 'antigravity' ? status.harnessId : 'claude-code'}`,
+                ),
+              },
+              ...view.choices.map((choice) => ({
+                value: choice.value,
+                label: choice.offered
+                  ? choice.name
+                  : t('agents.startMode.unoffered', { mode: choice.name }),
+                danger: isFullAccessMode(choice.value),
+              })),
+            ]}
+            onChange={(next) =>
+              apply({ startModes: { [status.id]: next === FOLLOW_AGENT ? null : next } })
+            }
+          />
+        )}
+      </RowLine>
+      {note && (
+        <p role="status" className={error ? 'k-row-note k-error' : 'k-row-note'} data-wrap="">
+          {note}
+        </p>
+      )}
+    </RowShell>
+  )
+}
+
+/** Remove an agent; a default one simply stops being registered. */
+function DangerGroup({ status }: { status: AgentStatus }) {
+  const { t } = useTranslation('settings')
+  const [removing, setRemoving] = useState(false)
+  return (
+    <section className="k-group">
+      <RowGroup>
+        {!status.isDefault && <ColorRow status={status} />}
+        <RowFrame
+          text={
+            <RowText name={t('agents.remove.name')} description={t('agents.remove.description')} />
+          }
+        >
+          <DangerButton onClick={() => setRemoving(true)}>
+            {t('agents.remove.buttonEllipsis')}
+          </DangerButton>
+        </RowFrame>
+      </RowGroup>
+      <RemoveDialog status={status} open={removing} onOpenChange={setRemoving} />
+    </section>
+  )
+}
+
+/** The dot an added agent's mark carries, chosen from the palette. */
+function ColorRow({ status }: { status: AgentStatus }) {
+  const { api } = useHostScope()
+  const { t } = useTranslation('settings')
+  const color = useScopedDot(status)
+  const [act, busy, error] = useAction()
+  return (
+    <RowFrame
+      text={<RowText name={t('agents.color.name')} description={t('agents.color.description')} />}
+    >
+      <ControlError error={error} />
+      <RadioGroup
+        aria-label={t('agents.color.name')}
+        value={color ?? 'none'}
+        disabled={busy}
+        onValueChange={(next) => {
+          if (isAgentColor(next)) act(() => api.settings.setAgentColor(status.id, next))
+        }}
+        className="k-swatches"
+      >
+        {AGENT_COLORS.map((option) => (
+          <RadioGroupItem
+            key={option}
+            value={option}
+            aria-label={t(`agents.color.${option}`)}
+            title={t(`agents.color.${option}`)}
+            style={{ backgroundColor: `var(--agent-${option})` }}
+            className="size-4.5 shadow-none data-checked:border-0 data-checked:shadow-[0_0_0_2px_var(--bg-surface),0_0_0_3.5px_var(--control-on)]"
+          />
+        ))}
+        <RadioGroupItem
+          value="none"
+          aria-label={t('agents.color.none')}
+          title={t('agents.color.none')}
+          className="size-4.5 items-center justify-center bg-transparent! text-muted-foreground shadow-none before:hidden data-checked:shadow-[0_0_0_2px_var(--bg-surface),0_0_0_3.5px_var(--control-on)]"
+        >
+          <svg
+            aria-hidden="true"
+            width="18"
+            height="18"
+            viewBox="0 0 20 20"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+          >
+            <circle cx="10" cy="10" r="8" />
+            <path d="M4.5 4.5L15.5 15.5" strokeLinecap="round" />
+          </svg>
+        </RadioGroupItem>
+      </RadioGroup>
+    </RowFrame>
+  )
+}
+
+/**
+ * An added agent's dot as the scoped host's settings have it, so a choice shows at once. A host
+ * from before colors reports none and has no dot to choose.
+ */
+function useScopedDot(status: AgentStatus | null): AgentColor | null {
+  const { useSettingsStore } = useHostScope()
+  const id = status && !status.isDefault ? status.id : null
+  return useSettingsStore((s) => (id ? agentColor(s.settings.addedAgents, id) : null))
+}
+
+function RemoveDialog({
+  status,
+  open,
+  onOpenChange,
+}: {
+  status: AgentStatus
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const { api } = useHostScope()
+  const { t } = useTranslation(['settings', 'common'])
+  const created = !!status.configDir?.created
+  const [trash, setTrash] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const remove = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      await api.settings.removeAgent(status.id, created && trash)
+      onOpenChange(false)
+      openAgentSettings(null)
+    } catch (e) {
+      setError(errorMessage(e))
+      setBusy(false)
+    }
+  }
+  return (
+    <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialogContent className={CONFIRM}>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t('agents.remove.title', { name: status.name })}</AlertDialogTitle>
+          <AlertDialogDescription>{t('agents.remove.body')}</AlertDialogDescription>
+        </AlertDialogHeader>
+        {created ? (
+          <div className="flex flex-col gap-2">
+            <label className="flex items-start gap-2.5 rounded-code bg-subtle px-3 py-2.5 text-left">
+              <Checkbox
+                checked={trash}
+                onCheckedChange={(value) => setTrash(value === true)}
+                className="mt-0.5"
+              />
+              <span className="flex flex-col gap-px">
+                <span className="text-ui font-medium text-primary">{t('agents.remove.trash')}</span>
+                <span className="text-xs text-secondary">{t('agents.remove.trashHint')}</span>
+              </span>
+            </label>
+            {status.harnessId === 'antigravity' && !status.isDefault && trash && (
+              <div className="k-agy-remove-safe">
+                <span className="k-agy-remove-safe__icon" aria-hidden="true">
+                  <Icon icon={Shield01Icon} size={14} />
+                </span>
+                <span>{t('agents.antigravity.removeSafeHint')}</span>
+              </div>
+            )}
+          </div>
+        ) : status.isDefault ? (
+          <p className="text-xs text-secondary">
+            {t('agents.remove.keepsDefault', { name: status.harnessName })}
+          </p>
+        ) : (
+          <p className="text-xs text-secondary">{t('agents.remove.keepsFolder')}</p>
+        )}
+        {error && <p className="text-xs text-danger">{error}</p>}
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" disabled={busy} onClick={() => void remove()}>
+            {t('agents.remove.button')}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
+
+function RenameDialog({
+  status,
+  open,
+  onOpenChange,
+}: {
+  status: AgentStatus
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const { api } = useHostScope()
+  const { t } = useTranslation(['settings', 'common'])
+  const [name, setName] = useState(status.name)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const trimmed = name.trim()
+  const tooLong = [...trimmed].length > AGENT_NAME_CHARS
+  const valid = trimmed.length > 0 && !tooLong
+  const submit = async (event: FormEvent): Promise<void> => {
+    event.preventDefault()
+    if (!valid || busy) return
+    if (trimmed === status.name) return onOpenChange(false)
+    setBusy(true)
+    try {
+      await api.settings.renameAgent(status.id, trimmed)
+      onOpenChange(false)
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (next) setName(status.name)
+        setError(null)
+        onOpenChange(next)
+      }}
+    >
+      <SettingsDialogContent className="sm:max-w-110">
+        <form className="contents" onSubmit={(event) => void submit(event)}>
+          <SettingsDialogHeader title={t('agents.rename.title')} />
+          <SettingsDialogBody>
+            <SettingsField
+              label={t('agents.add.name')}
+              htmlFor="agent-rename"
+              hint={
+                (tooLong || error) && (
+                  <span className="kettu-sd__error">
+                    {tooLong ? t('agents.add.nameTooLong', { count: AGENT_NAME_CHARS }) : error}
+                  </span>
+                )
+              }
+            >
+              <input
+                id="agent-rename"
+                value={name}
+                autoFocus
+                autoComplete="off"
+                spellCheck={false}
+                className={DIALOG_FIELD}
+                aria-invalid={tooLong || error !== null || undefined}
+                onFocus={(event) => event.currentTarget.select()}
+                onChange={(event) => {
+                  setName(event.target.value)
+                  setError(null)
+                }}
+              />
+            </SettingsField>
+          </SettingsDialogBody>
+          <SettingsDialogFooter>
+            <DialogClose render={<SetButton size="md" variant="ghost" />}>
+              {t('common:actions.cancel')}
+            </DialogClose>
+            <SetButton size="md" variant="primary" type="submit" disabled={!valid || busy}>
+              {t('agents.rename.save')}
+            </SetButton>
+          </SettingsDialogFooter>
+        </form>
+      </SettingsDialogContent>
+    </Dialog>
+  )
+}

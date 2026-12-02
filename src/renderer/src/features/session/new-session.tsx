@@ -1,0 +1,1524 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  Alert02Icon,
+  FlowIcon,
+  GitBranchIcon,
+  GitCommitIcon,
+  Message01Icon,
+  PlayIcon,
+  SparklesIcon,
+} from '@hugeicons/core-free-icons'
+import { useTranslation } from 'react-i18next'
+import { useShallow } from 'zustand/react/shallow'
+import { StarLine } from '@renderer/features/github-star/star-prompts'
+import type { KettuRole, Project, SessionSummary, StartNotice } from '@shared/agent-host'
+import { harnessOf } from '@shared/agents'
+import {
+  effectiveModeOf,
+  explicitTaskPermission,
+  isRankedHarness,
+  isWorkflowPermissionMode,
+  resolveInheritedParentMode,
+  resolveWorkflowStepPermission,
+  WORKFLOW_PERMISSION_MODES,
+  type WorkflowPermissionMode,
+} from '@shared/permission-modes'
+import type { AgentId, SlashCommand, UserContent } from '@shared/thread'
+import { usableWorkflow, type Workflow, type WireWorkflowEntry } from '@shared/workflow'
+import { limitsForModel } from '@shared/plan-limits'
+import { startNewSession } from '@renderer/app/actions'
+import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { ChatComposer } from '@renderer/components/affect/chat-composer'
+import { Button } from '@renderer/components/ui/button'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { FIX_URLS, reasonLabel } from '@renderer/features/agents/harness-problem'
+import { FixButton } from '@renderer/features/agents/fix-button'
+import { openInstall } from '@renderer/features/settings/harness-install'
+import { HostChip } from '@renderer/features/session/composer/host-chip'
+import { useModeControl } from '@renderer/features/session/composer/mode-control'
+import { isSelect } from '@renderer/features/session/composer/options'
+import { Glyph } from '@renderer/features/shell/glyph'
+import { NO_PROJECT_ICON } from '@renderer/features/shell/no-project-icon'
+import { ProjectMark } from '@renderer/features/shell/project-icon'
+import { ModelMenu, ModelMenuLoading } from '@renderer/features/session/composer/model-menu'
+import { SendButton } from '@renderer/features/session/composer/send-button'
+import type { SelectOption } from '@renderer/features/session/composer/levels'
+import { tightestLimit } from '@shared/session-groups'
+import { useHostLabel } from '@renderer/features/sidebar/host-label'
+import { ClosePaneButton, HeaderTools } from '@renderer/features/shell/header-tools'
+import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { usePane } from '@renderer/features/split/pane-context'
+import { useCloudOff } from '@renderer/lib/cloud'
+import { basename, limitPhrase, longAgo, resetTime } from '@renderer/lib/format'
+import { errorMessage, hostAt } from '@renderer/lib/host'
+import { hostOfPath } from '@renderer/lib/host-paths'
+import { newestLimits } from '@renderer/lib/plan-readings'
+import { isMod } from '@renderer/lib/platform'
+import { useClock, useNow } from '@renderer/lib/use-now'
+import { cn } from '@renderer/lib/utils'
+import { useAccountStore } from '@renderer/stores/account'
+import {
+  agentKey,
+  optionsLoaded,
+  optionsOn,
+  picksOf,
+  preparedFor,
+  useAgentOptionsStore,
+} from '@renderer/stores/agent-options'
+import {
+  agentName,
+  agentsOn,
+  usableAgents,
+  useAgentsStore,
+  usePlanReadings,
+} from '@renderer/stores/agents'
+import { loadProjectRepositories, useGitStore } from '@renderer/stores/git'
+import { needsRepositorySummaries } from '@renderer/stores/project-repos'
+import { shownHosts, useOtherHosts } from '@renderer/stores/hosts'
+import {
+  activeProjects,
+  findProjectForSession,
+  isFolderMissing,
+  useProjectsStore,
+} from '@renderer/stores/projects'
+import { hostOfSession, sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
+import { useSettingsStore } from '@renderer/stores/settings'
+import { useKettuRoles } from '@renderer/stores/kettu-roles'
+import { useHostWorkflows, useWorkflowsStore } from '@renderer/stores/workflows'
+import { useTasksStore } from '@renderer/stores/tasks'
+import { branchHold, useWorktreeChoice, worktreeRequest } from '@renderer/stores/worktree-choice'
+import { refreshLimits } from '@renderer/stores/usage'
+import {
+  chooseNewSessionHost,
+  chooseNewSessionProject,
+  choosePaneAgent,
+  newSessionPanel,
+  openAgentSettings,
+  openHarnessSettings,
+  openSession,
+  paneAgent,
+  useViewStore,
+} from '@renderer/stores/view'
+import { DropOverlay } from './attachments/drop-overlay'
+import { useFileDrop } from './attachments/use-file-drop'
+import {
+  formatAttachedArtifactsPrompt,
+  keepHostArtifactAttachments,
+} from './composer/artifact-attachments'
+import { attachmentContent, attachmentsBlock } from './composer/attachments'
+import { mentionResolver, NO_SURFACES, pluginRefs, surfaceRefs } from './composer/chips'
+import { draftMentions } from './composer/plugin-mentions'
+import { mentionSurfacesOf } from './composer/mention-surfaces'
+import {
+  hasMessage,
+  NEW_SESSION_DRAFT,
+  readDraft,
+  readDraftArtifacts,
+  readDraftAttachments,
+} from './composer/drafts'
+import { useAddMenu } from './composer/add-menu'
+import { StartStyles, TrayStyles } from './composer/affect-styles'
+import { PromptBox, type SlashNote } from './composer/prompt-box'
+import { useBlockedEnter } from './composer/use-blocked-enter'
+import { useSlashCommands } from './composer/use-slash-commands'
+import { useBoxText, usePromptBox } from './composer/use-prompt-box'
+import { AgentPicker } from './new-session/agent-picker'
+import { HostMenu } from './new-session/host-menu'
+import { ProjectMenu } from './new-session/project-menu'
+import { SourceFolderMenu } from './new-session/source-folder-menu'
+import {
+  enterNewSession,
+  leaveNewSession,
+  noteActivity,
+  prepareFor,
+  readFirstOptions,
+  refreshOnMenu,
+  setOption,
+  settleOptions,
+} from './new-session/prepared'
+import {
+  greetingMoment,
+  greetingPeriod,
+  lastStartedAt,
+  lineShown,
+  pickLine,
+  type GreetingMoment,
+  type GreetingPeriod,
+} from './new-session/greeting'
+import { pickupSessions, pickupState } from './new-session/picker'
+import { RecentArtifacts } from './new-session/recent-artifacts'
+import { AgentGuide } from './new-session/agent-guide'
+import { useGuideStatuses } from './new-session/guide-statuses'
+import {
+  agentNeed,
+  canStart,
+  menuAgents,
+  noAgentCanStart,
+  startValues,
+  type NoAgentReason,
+} from './new-session/start-options'
+import { applyRole, suggestedAgent, toggleRole, useRoleChoice } from './new-session/role-choice'
+import { useStartConfig } from './new-session/use-start-config'
+import { openTask } from './new-session/open-task'
+import {
+  chooseNewSessionMode,
+  chooseWorkflowPermissionMode,
+  resolveWorkflowSelection,
+  taskStarted,
+  useWorkflowChoice,
+} from './new-session/workflow-choice'
+import { TaskWorktreeNote, TaskWorktreeTag } from './new-session/workflow-menu'
+import { WorkflowLaunchCard } from './new-session/workflow-launch-card'
+import { WorkflowModelPicker } from './new-session/workflow-model-picker'
+import { runsSteps, workflowName } from './new-session/workflow-picks'
+import { WorktreeTrayTag } from './worktree/worktree-tag'
+import {
+  currentBase,
+  useWorktreeRepoCandidates,
+  useWorktreeStatus,
+} from './new-session/worktree-base'
+import {
+  resolveSelectedWorktreeRepos,
+  shouldUseMultiRepoWorktree,
+} from './new-session/worktree-repos'
+import { WorktreeMenu, WorktreeNote } from './new-session/worktree-menu'
+import { ParentLink } from './session-header'
+import { ColumnScroller } from './session-states'
+import { TurnDots } from './turn-dots'
+import { useSessionView } from './use-thread'
+import { isPhoneWindow } from '@renderer/features/shell/narrow'
+
+/**
+ * The New session screen, on affectUI's start screen: a greeting, then the Chat Composer with the
+ * permission mode, model and Send over the text and the project, the agent and the branch on its
+ * tray, then the list the user chose: sessions to pick up, the latest artifacts or nothing. The
+ * session is created on the first send, which also sends the message; opened for a sub-session,
+ * under its parent, in the parent's project.
+ */
+export function NewSessionView({
+  paneId,
+  project,
+  folder = null,
+  noProject = false,
+  hostId: chosenHost = null,
+  parentId = null,
+}: {
+  /** The pane that shows it; New session's own controls change that pane's view. */
+  paneId: string | null
+  project: Project | null
+  /** Chosen source folder within `project` when the project has multiple source folders. */
+  folder?: string | null
+  noProject?: boolean
+  /** The host chosen before a project, null for this computer; a project decides it once chosen. */
+  hostId?: string | null
+  /** A sub-session of that session, in its project. */
+  parentId?: string | null
+}) {
+  const { t } = useTranslation('session')
+  const chosenId = useViewStore((s) => (paneId ? paneAgent(s.layout, paneId) : null))
+  const parent = useSessionsStore((s) => (parentId ? s.byId[parentId] : undefined))
+  // The agents listed are those of the host the session will be on.
+  const startPath = parent?.projectPath ?? (noProject ? null : (folder ?? project?.path ?? null))
+  const folderMissing =
+    !parent && !noProject && !!project && !!startPath && isFolderMissing(project, startPath)
+  // Side panel tools require an existing project folder (or the parent session's folder).
+  const toolsPath = startPath && (parent || !folderMissing) ? startPath : null
+  const hostId = startPath === null ? chosenHost : hostOfPath(startPath)
+  const installed = useAgentsStore((s) => {
+    // This computer's agents are read after launch; until then the chosen agent stands.
+    if (hostId === null && !s.loaded) return !!chosenId
+    const status = chosenId ? agentsOn(s, hostId).byId[chosenId] : undefined
+    return !!status && canStart(status)
+  })
+  const agentId = installed ? chosenId : null
+  // From the kept draft, so a draft left on an earlier visit hides Pick up from the start.
+  const [holdsMessage, setHoldsMessage] = useState(() =>
+    hasMessage(
+      readDraft(NEW_SESSION_DRAFT),
+      readDraftAttachments(NEW_SESSION_DRAFT),
+      readDraftArtifacts(NEW_SESSION_DRAFT),
+    ),
+  )
+
+  const drop = useFileDrop(NEW_SESSION_DRAFT, false)
+  const cornered = usePane()?.cornered
+
+  useEffect(() => {
+    enterNewSession()
+    return () => leaveNewSession()
+  }, [])
+
+  const taskProject = !parent && !noProject && project && !folderMissing ? project : null
+  const taskPathForMode = taskProject ? (startPath ?? taskProject.path) : null
+  const sessionMode = useWorkflowChoice((s) =>
+    taskPathForMode ? (s.modes[taskPathForMode] ?? 'chat') : 'chat',
+  )
+  const inWorkflowMode = !!taskPathForMode && sessionMode === 'workflow'
+
+  return (
+    <div className="relative flex h-full min-h-0 flex-col" {...drop.handlers}>
+      {/* The screen's own bar names nothing and draws no line: the heading below says where you
+          are. A sub-session still leads with its parent. The scroller below pads its end by the
+          bar's height, so the start centers in the whole main area as in App Shell while menus
+          opened in it stay clear of the bar. */}
+      <TopBar className="shadow-none" cornered={cornered}>
+        {parent && (
+          <NoDrag className="min-w-0 gap-0.5">
+            <ParentLink parent={parent} />
+            <span className="shrink-0 truncate px-1.5 text-ui font-medium">
+              {t('newSession.subSessionTitle')}
+            </span>
+          </NoDrag>
+        )}
+        <span className="flex-1" />
+        {toolsPath ? (
+          <HeaderTools projectPath={toolsPath} panel={newSessionPanel(toolsPath)} />
+        ) : (
+          <NoDrag className="kp-bar-tools">
+            <ClosePaneButton />
+          </NoDrag>
+        )}
+      </TopBar>
+      <ColumnScroller className="flex flex-col pb-(--top-bar)">
+        <section className="ui-as-start" data-phase="start">
+          <StartStyles />
+          {inWorkflowMode ? (
+            <h1 className="ui-as-start__title">{t('newSession.workflow.heroTitle')}</h1>
+          ) : (
+            <WelcomeHeading />
+          )}
+          {taskPathForMode && (
+            <div
+              role="tablist"
+              aria-label={t('newSession.workflow.modeSwitch')}
+              className="mb-3 inline-flex items-center gap-0.5 rounded-[10px] bg-subtle p-0.5 shadow-[inset_0_0_0_0.5px_var(--border-subtle)]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!inWorkflowMode}
+                onClick={() => chooseNewSessionMode(taskPathForMode, 'chat')}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1.5 rounded-[7.5px] px-3.5 text-meta transition-all',
+                  !inWorkflowMode
+                    ? 'bg-surface font-medium text-primary shadow-xs'
+                    : 'text-secondary hover:text-primary',
+                )}
+              >
+                <Glyph icon={Message01Icon} size={13} />
+                <span>{t('newSession.workflow.chat')}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inWorkflowMode}
+                onClick={() => chooseNewSessionMode(taskPathForMode, 'workflow')}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1.5 rounded-[7.5px] px-3.5 text-meta transition-all',
+                  inWorkflowMode
+                    ? 'bg-surface font-medium text-primary shadow-xs'
+                    : 'text-secondary hover:text-primary',
+                )}
+              >
+                <Glyph icon={FlowIcon} size={13} />
+                <span>{t('newSession.workflow.label')}</span>
+              </button>
+            </div>
+          )}
+          <DraftComposer
+            paneId={paneId}
+            agentId={agentId}
+            hostId={hostId}
+            project={project}
+            folder={folder}
+            noProject={noProject}
+            parent={parent}
+            onInput={setHoldsMessage}
+          >
+            {!inWorkflowMode && <StartList hidden={holdsMessage} />}
+          </DraftComposer>
+        </section>
+      </ColumnScroller>
+      {!parent && !inWorkflowMode && <StarLine hidden={holdsMessage} />}
+      <DropOverlay shown={drop.over} starting={false} agentName="" />
+    </div>
+  )
+}
+
+function WelcomeHeading() {
+  const { t } = useTranslation('session')
+  const cloudOff = useCloudOff()
+  const account = useAccountStore((s) =>
+    s.status?.state === 'signed-in' ? s.status.account.name?.trim() || null : null,
+  )
+  // Self-hosted, there is no account to name.
+  const name = cloudOff ? null : account
+  const lastStarted = useSessionsStore((s) => (s.loaded ? lastStartedAt(s.byId) : undefined))
+  // A primitive, so the heading re-renders only when the period or the moment changes.
+  const key = useClock(
+    (now) => `${greetingPeriod(new Date(now))}:${greetingMoment(now, lastStarted)}`,
+  )
+  const [period, moment] = key.split(':') as [GreetingPeriod, GreetingMoment]
+  const hello = t(`newSession.greeting.hello.${moment === 'back' ? 'back' : period}`)
+  const greeting = name ? t('newSession.greeting.named', { hello, name }) : hello
+  const own = moment === 'first' || moment === 'back' ? null : moment
+  const shortLines = own
+    ? (t(`newSession.greeting.lines.${own}`, { returnObjects: true }) as readonly string[])
+    : []
+  // A period offers its greeting beside its own lines; the other moments replace both.
+  const lines =
+    moment === 'first'
+      ? [t('newSession.greeting.first')]
+      : moment === period || moment === 'back'
+        ? [greeting, ...shortLines]
+        : shortLines
+  const index = useMemo(() => pickLine(key, lines.length), [key, lines.length])
+  useEffect(() => lineShown(key, index), [key, index])
+  return <h1 className="ui-as-start__title">{lines[index]}</h1>
+}
+
+const NO_COMMANDS: SlashCommand[] = []
+
+function DraftComposer({
+  paneId,
+  agentId,
+  hostId,
+  project,
+  folder,
+  noProject,
+  parent,
+  onInput,
+  children,
+}: {
+  paneId: string | null
+  agentId: AgentId | null
+  /** The other host the session will be on, null for this computer. */
+  hostId: string | null
+  project: Project | null
+  folder: string | null
+  noProject: boolean
+  parent: SessionSummary | undefined
+  /** Told on each change whether the draft holds what Send takes. */
+  onInput: (holdsMessage: boolean) => void
+  children?: ReactNode
+}) {
+  const { t } = useTranslation('session')
+  const { t: tc } = useTranslation('composer')
+  const [projectError, setProjectError] = useState<string | null>(null)
+  const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
+  const status = useAgentsStore((s) => (agentId ? agentsOn(s, hostId).byId[agentId] : undefined))
+  const readings = usePlanReadings()
+  const limits = status ? newestLimits(readings, status) : undefined
+  // A default agent that became usable after this page opened, such as the first start's, is what
+  // the page starts with; without one, the only agent the host can start is.
+  const defaultAgent = useSettingsStore((s) => s.settings.general.defaultAgent)
+  const defaultOff = useSettingsStore(
+    (s) => !!defaultAgent && s.settings.disabledAgents.includes(defaultAgent),
+  )
+  const defaultUsable = useAgentsStore((s) => {
+    // Until this computer's agents are read after launch, the settings say whether it is off.
+    if (!s.loaded) return !!defaultAgent && !defaultOff
+    const candidate = defaultAgent ? s.byId[defaultAgent] : undefined
+    return !!candidate && canStart(candidate)
+  })
+  const onlyAgent = useAgentsStore((s) => {
+    if (hostId === null ? !s.loaded : !(hostId in s.hosts)) return null
+    const { order, byId } = agentsOn(s, hostId)
+    const startable = menuAgents(usableAgents(order, byId))
+    return startable.length === 1 ? startable[0]!.id : null
+  })
+  useEffect(() => {
+    if (!paneId || agentId || parent) return
+    // The default agent is this computer's setting, so another host starts on its only agent.
+    const starts = hostId === null && defaultAgent && defaultUsable ? defaultAgent : onlyAgent
+    if (starts) choosePaneAgent(paneId, starts)
+  }, [paneId, agentId, parent, hostId, defaultAgent, defaultUsable, onlyAgent])
+  // The agents that are on, once they are read.
+  const onAgents = useAgentsStore(
+    useShallow((s) => {
+      if (hostId === null ? !s.loaded : !(hostId in s.hosts)) return null
+      const { order, byId } = agentsOn(s, hostId)
+      return usableAgents(order, byId).filter((a) => !a.disabled)
+    }),
+  )
+  const stopped = onAgents && noAgentCanStart(onAgents)
+  // This computer has no agent at all, not merely none that is on: the install guide shows.
+  const noAgent = useAgentsStore(
+    (s) => hostId === null && s.loaded && usableAgents(s.order, s.byId).length === 0,
+  )
+  const guide = useGuideStatuses()
+  const now = useNow()
+  const name = agentId ? agentName(agentId, hostId) : null
+  // A sub-session of a session started with No project shares its parent's scratch folder.
+  const inScratch = noProject || !!parent?.scratch
+  const projectPath = parent?.projectPath ?? (noProject ? null : (folder ?? project?.path ?? null))
+  const folderMissing =
+    !inScratch && !!project && !!projectPath && isFolderMissing(project, projectPath)
+  const box = usePromptBox({
+    draft: NEW_SESSION_DRAFT,
+    sessionId: null,
+    projectPath,
+    noProject: inScratch,
+    hostId,
+    disabled: false,
+    onActivity: noteActivity,
+  })
+  const { attachments, artifacts, editor } = box
+  useEffect(() => {
+    keepHostArtifactAttachments(NEW_SESSION_DRAFT, hostId)
+  }, [hostId])
+  const ready = inScratch || (!!project && !folderMissing)
+  // Read as values, so typing renders New session only when one of them changes.
+  const heldBy = useBoxText(box, (text) => attachmentsBlock(attachments, text)?.message ?? null)
+  const held = heldBy === null ? null : attachmentsBlock(attachments, box.source.text)
+  const holdsMessage = useBoxText(box, (text) => hasMessage(text, attachments, artifacts))
+  // A sub-session works in its parent's worktree, so only a top-level session in a repository
+  // with a commit (or a multi-repo project with at least one valid repository) chooses one.
+  const workingPath = !parent && !inScratch && project ? (projectPath ?? project.path) : null
+  const gitStatus = useWorktreeStatus(workingPath ?? '')
+  const multiRepoWorktree = !parent && !inScratch && shouldUseMultiRepoWorktree(project)
+  const repoCandidates = useWorktreeRepoCandidates(multiRepoWorktree ? project : null, workingPath)
+  const ownerProjectPath = project?.path ?? workingPath ?? ''
+  const userPickedRepos = useWorktreeChoice((s) =>
+    ownerProjectPath ? s.repositories[ownerProjectPath] : undefined,
+  )
+  const defaultRepoSetting = useWorktreeChoice((s) =>
+    ownerProjectPath ? s.defaultRepositories[ownerProjectPath] : undefined,
+  )
+  const selectedWorktreeRepos = useMemo(
+    () =>
+      multiRepoWorktree
+        ? resolveSelectedWorktreeRepos(repoCandidates, userPickedRepos, defaultRepoSetting)
+        : [],
+    [multiRepoWorktree, repoCandidates, userPickedRepos, defaultRepoSetting],
+  )
+  const canUseWorktree = !!gitStatus || (multiRepoWorktree && repoCandidates.length > 0)
+  const plainProjectRoot =
+    multiRepoWorktree &&
+    !!project?.repositories?.some((repo) => repo.source === 'root' && !repo.git)
+  const shouldLoadProjectRepos =
+    !parent && !inScratch && !!project && needsRepositorySummaries(project)
+  useEffect(() => {
+    if (shouldLoadProjectRepos && project) {
+      void loadProjectRepositories(project.path).catch(() => {})
+    }
+  }, [shouldLoadProjectRepos, project])
+
+  const whereWorktree = useWorktreeChoice((s) =>
+    workingPath ? s.where[workingPath] === 'worktree' : false,
+  )
+  const noWorktreeRepos =
+    canUseWorktree && multiRepoWorktree && whereWorktree && selectedWorktreeRepos.length === 0
+  const branchHeld = useWorktreeChoice((s) =>
+    canUseWorktree && workingPath && s.where[workingPath] === 'worktree'
+      ? branchHold(s, workingPath)
+      : null,
+  )
+  const templateError = useWorktreeChoice((s) =>
+    workingPath ? (s.templateError[workingPath] ?? null) : null,
+  )
+  // A task runs in a project of its own host, never as a sub-session or with No project.
+  const taskProject = !parent && !inScratch && project && !folderMissing ? project : null
+  const taskPath = taskProject ? (workingPath ?? taskProject.path) : null
+  const workflows = useHostWorkflows(hostId)
+  const sessionMode = useWorkflowChoice((s) => (taskPath ? (s.modes[taskPath] ?? 'chat') : 'chat'))
+  const storedSelection = useWorkflowChoice((s) => (taskPath ? s.selections[taskPath] : undefined))
+  const modelPolicy = useWorkflowChoice((s) => s.modelPolicy)
+  const draftStepPins = useWorkflowChoice((s) => s.stepPins)
+  const aiPrefs = useWorkflowChoice((s) => s.aiPrefs)
+  const workflowMode = !!taskPath && sessionMode === 'workflow'
+  const selection = useMemo(
+    () => (workflowMode ? resolveWorkflowSelection(storedSelection, workflows.entries) : null),
+    [workflowMode, storedSelection, workflows.entries],
+  )
+  const workflow =
+    selection?.kind === 'library'
+      ? workflows.entries.find(
+          (entry): entry is WireWorkflowEntry & { workflow: Workflow } =>
+            entry.id === selection.workflowId && usableWorkflow(entry),
+        )
+      : undefined
+  const marketTarget = selection?.kind === 'market' ? selection : null
+  const aiGenerateMode = selection?.kind === 'ai'
+  const fallbackStepAgent = useMemo(() => {
+    const startable = (onAgents ?? []).filter((a) => canStart(a) && runsSteps(a))
+    if (agentId && startable.some((a) => a.id === agentId)) return agentId
+    return startable[0]?.id ?? agentId
+  }, [onAgents, agentId])
+  const effectiveWorkflowAgentId = modelPolicy === 'auto' ? fallbackStepAgent : agentId
+  const startingTask = workflowMode && !aiGenerateMode
+  // The first step goes to the chosen/auto step agent, which must support workflow steps.
+  const firstOff =
+    startingTask &&
+    modelPolicy === 'manual' &&
+    (!workflow || workflow.workflow.steps[0]?.by === 'agent') &&
+    !!status &&
+    !runsSteps(status)
+  const libraryPendingApproval =
+    selection?.kind === 'library' &&
+    workflows.entries.some((e) => e.id === selection.workflowId && !usableWorkflow(e))
+  const canSend = workflowMode
+    ? aiGenerateMode
+      ? !!effectiveWorkflowAgentId && !!taskProject && holdsMessage && !held
+      : !!effectiveWorkflowAgentId &&
+        !!taskProject &&
+        (!!workflow || !!marketTarget) &&
+        !libraryPendingApproval &&
+        holdsMessage &&
+        !held &&
+        attachments.length === 0 &&
+        !firstOff
+    : !!agentId && ready && holdsMessage && !held && !branchHeld && !noWorktreeRepos
+  const parentConfig = useSessionView(parent?.id ?? '')?.config
+  const cachedEntry = useAgentOptionsStore((s) =>
+    agentId ? optionsOn(s, hostId)[agentId] : undefined,
+  )
+  const inheritedMode = useMemo(
+    () =>
+      parent && agentId && parentConfig
+        ? resolveInheritedParentMode({
+            parentAgentId: parent.agentId,
+            parentConfig,
+            targetAgentId: agentId,
+            targetConfig: cachedEntry?.config,
+          })
+        : null,
+    [parent, agentId, parentConfig, cachedEntry?.config],
+  )
+  const config = useStartConfig(agentId, undefined, hostId, inheritedMode)
+  // The role chosen for the next session, which a workflow's steps replace with their own.
+  const roles = useKettuRoles(hostId)
+  const roleRef = useRoleChoice((s) => s.ref)
+  const role = workflowMode ? null : (roles.find((r) => r.ref === roleRef) ?? null)
+  const roleAgents = useMemo(() => (onAgents ?? []).filter(canStart), [onAgents])
+  useEffect(() => {
+    if (role) applyRole(role, agentId, roleAgents, hostId, config)
+  }, [role, agentId, roleAgents, hostId, config])
+  const model = config?.find((o) => o.category === 'model' && isSelect(o))
+  // A used-up window of another model does not hold the picked one back.
+  const tightest = limits ? tightestLimit(limitsForModel(limits, model), now) : null
+  const reached = tightest?.state === 'reached' ? tightest : null
+  const sending = useRef(false)
+  // An agent that must sign in first opens no session until it has, which is known once this
+  // computer's agents are read after launch.
+  const agentsRead = useAgentsStore((s) => hostId !== null || s.loaded)
+  const signIn = !!status && agentNeed(status) === 'sign-in'
+  const parentId = parent?.id ?? null
+  // The commands the session will list once it starts, as its agent reported them to the session
+  // the first message will use.
+  const reported = useAgentOptionsStore((s) =>
+    agentId ? preparedFor(s, hostId, agentId)?.summary?.prepared?.commands : undefined,
+  )
+  const opening = useAgentOptionsStore((s) => {
+    const prepared = agentId ? preparedFor(s, hostId, agentId) : null
+    return !prepared || (!prepared.summary && !prepared.error)
+  })
+  // The agent's options are on their way: its prepared session or, without a folder, a first read.
+  const readingOptions = useAgentOptionsStore((s) => {
+    if (!agentId) return false
+    const prepared = preparedFor(s, hostId, agentId)
+    if (prepared) return prepared.opening && !prepared.summary && !prepared.error
+    return s.firstReads[agentKey(hostId, agentId)]?.reading === true
+  })
+  const task = startingTask
+  // Kettu's `/btw` asks about a conversation, and there is none yet; a task's message is its
+  // requirement, never a command.
+  const agentCommands = useMemo(
+    () => (task || !reported ? NO_COMMANDS : reported.filter((c) => c.name !== 'btw')),
+    [task, reported],
+  )
+  const slashCommands = useSlashCommands(hostId, NO_COMMANDS, agentCommands)
+  const commands = task ? NO_COMMANDS : slashCommands
+  const commandsNote: SlashNote | null =
+    !agentId || signIn || task ? null : !ready ? 'chooseProject' : opening ? 'loading' : null
+  const add = useAddMenu({
+    box,
+    agentName: name ?? tc('attachments.theAgent'),
+    commands,
+  })
+
+  // The session the first message will use opens while it is written, so the menu shows what the
+  // agent reports for it and the send only adopts it.
+  useEffect(() => {
+    prepareFor(
+      agentId && ready && agentsRead && !signIn ? { hostId, agentId, projectPath, parentId } : null,
+    )
+  }, [hostId, agentId, ready, agentsRead, signIn, projectPath, parentId])
+
+  // Without a folder nothing is prepared, so an agent with no options cached reads them once, and
+  // the menu lists its models before a project is chosen.
+  const cacheLoaded = useAgentOptionsStore((s) => optionsLoaded(s, hostId))
+  useEffect(() => {
+    if (agentId && hostId === null && !ready && agentsRead && !signIn && cacheLoaded) {
+      void readFirstOptions(hostId, agentId)
+    }
+  }, [agentId, hostId, ready, agentsRead, signIn, cacheLoaded])
+
+  // A phone would raise its keyboard over half the screen before anything was asked of it.
+  useEffect(() => {
+    if (!isPhoneWindow()) editor.current?.focus()
+  }, [editor])
+
+  useEffect(() => onInput(holdsMessage), [holdsMessage, onInput])
+
+  // With a workflow the message starts a task, using Auto pool selection or the manual agent.
+  const startTask = async (
+    entry: WireWorkflowEntry,
+    options: Record<string, string | boolean>,
+    permissionMode?: WorkflowPermissionMode,
+  ) => {
+    const startAgentId = effectiveWorkflowAgentId
+    if (!startAgentId || !taskPath) return
+    const taken = box.take()
+    const base = gitStatus ? currentBase(gitStatus) : null
+    const pins = Object.keys(draftStepPins).length > 0 ? draftStepPins : undefined
+    try {
+      const view = await useTasksStore.getState().start(
+        {
+          projectPath: taskPath,
+          workflowId: entry.id,
+          text: formatAttachedArtifactsPrompt(taken.prompt, taken.artifacts),
+          agentId: startAgentId,
+          autoAgent: modelPolicy === 'auto',
+          options: modelPolicy === 'auto' ? {} : options,
+          ...(pins ? { pins } : {}),
+          ...(permissionMode ? { permissionMode } : {}),
+          ...(base ? { worktree: { base } } : {}),
+        },
+        hostId,
+      )
+      taskStarted()
+      openTask(view.id)
+    } catch (error) {
+      box.restore(taken)(error)
+    }
+  }
+
+  // The message leaves the draft with the request and comes back to it if the start fails.
+  const send = async () => {
+    const activeAgentId = workflowMode ? effectiveWorkflowAgentId : agentId
+    if (!canSend || !activeAgentId || sending.current) return
+    sending.current = true
+    try {
+      try {
+        await settleOptions(hostId, activeAgentId)
+      } catch (error) {
+        box.setError(errorMessage(error))
+        return
+      }
+      const optionsState = useAgentOptionsStore.getState()
+      const entry = optionsOn(optionsState, hostId)[activeAgentId]
+      const prepared = preparedFor(optionsState, hostId, activeAgentId)
+      const preparedList = prepared?.summary?.prepared?.config
+      const picks = picksOf(optionsState, hostId, activeAgentId)
+      // Include the prepared session's effective values under any unsettled picks so sessions that
+      // cannot adopt it (such as new worktrees or roles) keep one-off choices like permission mode.
+      const options =
+        entry || preparedList
+          ? startValues(entry, picks, {
+              startMode: true,
+              inheritedMode,
+              prepared: preparedList,
+            })
+          : null
+      if (startingTask && (workflow || marketTarget)) {
+        const sourceConfig = preparedList ?? entry?.config
+        const explicitPermission = useWorkflowChoice.getState().permissionMode
+        const effective =
+          explicitPermission === null && sourceConfig
+            ? effectiveModeOf(activeAgentId, sourceConfig)
+            : null
+        const resolvedPermission =
+          explicitPermission ?? (effective?.planning ? ('ask' as const) : undefined)
+        const kept = Object.fromEntries(
+          Object.entries(options ?? {}).filter(
+            ([id]) =>
+              resolvedPermission === undefined ||
+              sourceConfig?.find((o) => o.id === id)?.category !== 'mode',
+          ),
+        )
+        if (resolvedPermission === undefined && rawMode && !(rawMode.id in kept)) {
+          kept[rawMode.id] = rawMode.value
+        }
+        let targetEntry: WireWorkflowEntry | undefined = workflow
+        if (!targetEntry && marketTarget) {
+          try {
+            const added = await hostAt(hostId, 'market.addCommunityWorkflow', {
+              id: marketTarget.listingId,
+            })
+            targetEntry = await hostAt(hostId, 'workflows.approve', {
+              workflowId: added.id,
+              hash: added.hash,
+            })
+            await useWorkflowsStore.getState().load(hostId)
+          } catch (error) {
+            box.setError(errorMessage(error))
+            return
+          }
+        }
+        if (targetEntry) {
+          await startTask(targetEntry, kept, resolvedPermission)
+        }
+        return
+      }
+      const preparedId = prepared?.summary?.id ?? null
+      const rawText = editor.current?.text() ?? box.source.text
+      const baseText = formatAttachedArtifactsPrompt(rawText, artifacts)
+      const text = aiGenerateMode
+        ? [
+            t('newSession.workflow.aiGeneratePromptHeader'),
+            aiPrefs.preferMarket ? `- ${t('newSession.workflow.aiPrefMarket')}` : null,
+            aiPrefs.addReview ? `- ${t('newSession.workflow.aiPrefReview')}` : null,
+            aiPrefs.allowParallel ? `- ${t('newSession.workflow.aiPrefParallel')}` : null,
+            '',
+            baseText,
+          ]
+            .filter((line) => line !== null)
+            .join('\n')
+        : baseText
+      const surfaces = projectPath ? mentionSurfacesOf(newSessionPanel(projectPath)) : NO_SURFACES
+      const content: UserContent[] = [
+        ...(text.trim() ? [{ type: 'text' as const, text }] : []),
+        ...attachmentContent(attachments),
+        ...surfaceRefs(rawText, mentionResolver([], null, surfaces)).map((ref) => ({
+          type: 'ref' as const,
+          ref,
+        })),
+        ...pluginRefs(
+          rawText,
+          mentionResolver([], null, NO_SURFACES, draftMentions(NEW_SESSION_DRAFT)),
+        ).map((ref) => ({ type: 'ref' as const, ref: { kind: 'plugin' as const, ...ref } })),
+      ]
+      // A worktree chosen before the project's status is read is still a worktree.
+      const worktree =
+        workingPath && !inScratch
+          ? worktreeRequest(
+              workingPath,
+              gitStatus ? currentBase(gitStatus) : null,
+              multiRepoWorktree ? selectedWorktreeRepos : undefined,
+            )
+          : null
+      void startNewSession(
+        activeAgentId,
+        projectPath,
+        content,
+        options,
+        preparedId,
+        worktree,
+        role?.ref ?? null,
+        hostId,
+      )
+    } finally {
+      sending.current = false
+    }
+  }
+
+  const blocked = !(workflowMode ? effectiveWorkflowAgentId : agentId)
+    ? t('newSession.chooseAgentFirst')
+    : !inScratch && !project
+      ? t('newSession.chooseProjectFirst')
+      : folderMissing
+        ? t('newSession.missingLine')
+        : libraryPendingApproval
+          ? t('newSession.workflow.needsApprovalHint')
+          : firstOff
+            ? t('newSession.workflow.stepAgents')
+            : startingTask && attachments.length > 0
+              ? t('newSession.workflow.textOnly')
+              : !workflowMode && noWorktreeRepos
+                ? t('worktree.selectAtLeastOneRepo')
+                : !workflowMode && branchHeld === 'invalid'
+                  ? t('worktree.branchInvalid')
+                  : !workflowMode && branchHeld === 'failed'
+                    ? t('worktree.templateFailed', { message: templateError })
+                    : !workflowMode && branchHeld === 'reading'
+                      ? t('worktree.templateReading')
+                      : (held?.message ?? null)
+  const blockedEnter = useBlockedEnter({
+    // A missing folder is said under the box already.
+    reason: folderMissing ? null : blocked,
+    waiting: blocked !== null && blocked === held?.message && held.adding,
+    source: box.source,
+    attachments,
+    send: () => void send(),
+  })
+  const shownError =
+    box.error ?? (held && !held.adding ? held.message : null) ?? blockedEnter.refused
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== 'Enter') return
+    const sends = sendKey === 'enter' ? !event.shiftKey : isMod(event)
+    if (!sends) return
+    event.preventDefault()
+    if (canSend) void send()
+    else if (holdsMessage) blockedEnter.enter()
+  }
+
+  const choose = (id: AgentId) => {
+    if (paneId) choosePaneAgent(paneId, id)
+    requestAnimationFrame(() => editor.current?.focus())
+  }
+
+  // The role's suggested agent, when this computer has it, is the tray's agent; the user may change it.
+  const chooseRole = (picked: KettuRole, suggested: AgentId | null) => {
+    toggleRole(picked.ref)
+    if (useRoleChoice.getState().ref !== null && suggested && paneId) {
+      choosePaneAgent(paneId, suggested)
+    }
+    requestAnimationFrame(() => editor.current?.focus())
+  }
+
+  // The host's most recent project comes with it, as the first project does when none is chosen.
+  const projects = useProjectsStore((s) => s.projects)
+  const chooseHost = (next: string | null) => {
+    const first = activeProjects(projects).find((p) => hostOfPath(p.path) === next && !p.missing)
+    chooseNewSessionHost(next, first?.path ?? null)
+    requestAnimationFrame(() => editor.current?.focus())
+  }
+
+  const workflowPermissionMode = useWorkflowChoice((s) => s.permissionMode)
+  // New session's picks only change what the session starts with, which the send reads.
+  const pick = (optionId: string, value: string | boolean) => {
+    if (agentId) setOption(hostId, agentId, optionId, value)
+    return Promise.resolve(true)
+  }
+  const rawMode = config?.find((o): o is SelectOption => o.category === 'mode' && isSelect(o))
+  const mode: SelectOption | undefined = useMemo(() => {
+    if (!agentId) return undefined
+    if (!startingTask) return rawMode
+    if (rawMode) {
+      const choices = rawMode.choices.filter((c) => c.value !== 'plan')
+      if (choices.length > 0) {
+        if (!isRankedHarness(harnessOf(agentId))) {
+          const value = choices.some((c) => c.value === rawMode.value)
+            ? rawMode.value
+            : choices[0]!.value
+          return { ...rawMode, value, choices }
+        }
+        const planning = effectiveModeOf(agentId, config ?? [rawMode])?.planning === true
+        const mapped =
+          workflowPermissionMode !== null
+            ? resolveWorkflowStepPermission({
+                policy: explicitTaskPermission({ permissionMode: workflowPermissionMode }),
+                targetAgentId: agentId,
+                targetConfig: [rawMode],
+              }).mode?.value
+            : planning
+              ? resolveWorkflowStepPermission({
+                  policy: explicitTaskPermission({ permissionMode: 'ask' }),
+                  targetAgentId: agentId,
+                  targetConfig: [rawMode],
+                }).mode?.value
+              : rawMode.value
+        const value = mapped && choices.some((c) => c.value === mapped) ? mapped : choices[0]!.value
+        return { ...rawMode, value, choices }
+      }
+    }
+    return {
+      id: 'workflow_permission',
+      name: t('workflow.permission.label'),
+      category: 'mode',
+      type: 'select',
+      value: workflowPermissionMode ?? 'ask',
+      choices: WORKFLOW_PERMISSION_MODES.map((level) => ({
+        value: level,
+        name: t(`workflow.permission.modes.${level}.name`),
+        description: t(`workflow.permission.modes.${level}.description`),
+      })),
+    }
+  }, [agentId, startingTask, rawMode, config, workflowPermissionMode, t])
+  const pickMode = (optionId: string, value: string | boolean) => {
+    if (startingTask && agentId && typeof value === 'string') {
+      if (rawMode && !isRankedHarness(harnessOf(agentId))) {
+        chooseWorkflowPermissionMode(null)
+        return pick(optionId, value)
+      }
+      if (isWorkflowPermissionMode(value)) {
+        chooseWorkflowPermissionMode(value)
+        return Promise.resolve(true)
+      }
+      const level = explicitTaskPermission({ agentId, mode: value })?.level ?? 'ask'
+      chooseWorkflowPermissionMode(level)
+      return Promise.resolve(true)
+    }
+    return pick(optionId, value)
+  }
+  const modeControl = useModeControl(mode, pickMode)
+  const hasModelMenu =
+    !!agentId &&
+    !!config?.some(
+      (o) =>
+        o.type === 'boolean' ||
+        o.category === 'model' ||
+        o.category === 'model_config' ||
+        o.category === 'thought_level',
+    )
+
+  return (
+    <>
+      {noAgent && guide && <AgentGuide statuses={guide} />}
+      <div
+        className="ui-as-start__composer kettu-composer"
+        data-composer=""
+        data-composer-session={NEW_SESSION_DRAFT}
+        data-variant="new"
+      >
+        <ChatComposer
+          field={
+            <PromptBox
+              box={box}
+              agentId={agentId}
+              hostId={hostId}
+              agentName={name ?? tc('attachments.theAgent')}
+              commands={commands}
+              commandsNote={commandsNote}
+              placeholder={
+                reached?.resetsAt
+                  ? tc(
+                      reached.extraUsage
+                        ? 'prompt.placeholder.limitExtraUsage'
+                        : 'prompt.placeholder.limitReached',
+                      { limit: limitPhrase(reached), time: resetTime(reached.resetsAt) },
+                    )
+                  : workflowMode
+                    ? aiGenerateMode
+                      ? t('newSession.workflow.aiPromptPlaceholder')
+                      : t('newSession.workflow.promptPlaceholder', {
+                          name: marketTarget?.name ?? (workflow ? workflowName(workflow) : ''),
+                        })
+                    : t('newSession.describeTask')
+              }
+              label={name ? t('newSession.messageAgent', { agent: name }) : t('newSession.message')}
+              size={{
+                minHeight: 'calc(2 * var(--prose-size) + 14px)',
+                padding: '0',
+                lineHeight: 'calc(var(--prose-size) + 7px)',
+              }}
+              onKeyDown={onKeyDown}
+            />
+          }
+          onFieldFocus={box.focus}
+          addSections={add.sections}
+          onAttach={add.onAttach}
+          addDisabled={add.disabled}
+          addRequest={box.addRequest}
+          {...modeControl}
+          models={[]}
+          modelSlot={
+            (workflowMode && modelPolicy === 'auto') || !hasModelMenu || !agentId ? (
+              !(workflowMode && modelPolicy === 'auto') &&
+              config === null &&
+              readingOptions && <ModelMenuLoading />
+            ) : (
+              <ModelMenu
+                agentId={agentId}
+                hostId={hostId}
+                harness={status?.harnessName ?? name ?? ''}
+                config={config ?? []}
+                onSelect={pick}
+                onOpenChange={(open) => {
+                  if (!open || !status) return
+                  if (status.state === 'ready' && status.capabilities.reports) {
+                    refreshLimits(agentId, hostId).catch((error: unknown) =>
+                      console.warn(`Could not read the plan limits: ${errorMessage(error)}`),
+                    )
+                  }
+                  if (status.state === 'ready') refreshOnMenu(hostId, [agentId])
+                }}
+                source={status?.version ? `${status.harnessName} ${status.version}` : null}
+              />
+            )
+          }
+          voice={false}
+          send={
+            workflowMode ? (
+              <Tooltip>
+                <TooltipTrigger render={<span className="kettu-send-wrap" />}>
+                  <button
+                    type="button"
+                    disabled={!canSend}
+                    onClick={() => void send()}
+                    className={cn(
+                      'inline-flex h-7.5 items-center gap-1.5 rounded-full px-3 text-meta font-medium transition-colors',
+                      canSend
+                        ? 'bg-(--control-on-tint) text-(--control-on) hover:bg-[color-mix(in_srgb,var(--control-on)_14%,transparent)]'
+                        : 'bg-subtle text-tertiary opacity-60',
+                    )}
+                  >
+                    <Glyph icon={aiGenerateMode ? SparklesIcon : PlayIcon} size={12} />
+                    <span>
+                      {aiGenerateMode
+                        ? t('newSession.workflow.ctaGenerate')
+                        : marketTarget
+                          ? t('newSession.workflow.ctaAddAndStart')
+                          : t('newSession.workflow.ctaStart')}
+                    </span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>{blocked ?? t('newSession.send')}</TooltipContent>
+              </Tooltip>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger render={<span className="kettu-send-wrap" />}>
+                  <SendButton
+                    disabled={!canSend}
+                    label={t('newSession.send')}
+                    onClick={() => void send()}
+                  />
+                </TooltipTrigger>
+                <TooltipContent>{blocked ?? t('newSession.send')}</TooltipContent>
+              </Tooltip>
+            )
+          }
+          labels={{
+            composer: name
+              ? t('newSession.messageAgent', { agent: name })
+              : t('newSession.message'),
+            add: tc('attachments.add'),
+            addMenu: tc('attachments.add'),
+            approvalMenu: tc('controls.permissionMode'),
+            selected: (label) => tc('controls.selected', { label }),
+            voiceInput: tc('controls.voiceInput'),
+            discardRecording: tc('controls.discardRecording'),
+            useRecording: tc('controls.useRecording'),
+          }}
+          foot={
+            <div className="ui-as-composer__tray kettu-tray">
+              <TrayStyles />
+              <span className="kettu-tray__group">
+                {parent ? (
+                  <>
+                    <HostChip hostId={hostId} />
+                    <ParentProject
+                      project={project ?? findProjectForSession(projects, parent) ?? null}
+                      scratch={parent.scratch}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <HostMenu hostId={hostId} onChoose={chooseHost} />
+                    <ProjectMenu
+                      project={project}
+                      noProject={noProject}
+                      onError={setProjectError}
+                      chip
+                      host={hostId}
+                    />
+                    {!noProject && (
+                      <SourceFolderMenu
+                        project={project}
+                        folder={projectPath}
+                        onChoose={(nextFolder) => {
+                          chooseNewSessionProject(nextFolder)
+                          requestAnimationFrame(() => editor.current?.focus())
+                        }}
+                      />
+                    )}
+                  </>
+                )}
+                {workflowMode ? (
+                  <WorkflowModelPicker
+                    hostId={hostId}
+                    agentId={effectiveWorkflowAgentId}
+                    onChooseManual={choose}
+                  />
+                ) : (
+                  <AgentPicker
+                    agentId={agentId}
+                    onChoose={choose}
+                    onChooseRole={chooseRole}
+                    hostId={hostId}
+                  />
+                )}
+                {startingTask && gitStatus ? (
+                  <TaskWorktreeTag base={currentBase(gitStatus)} />
+                ) : canUseWorktree && workingPath ? (
+                  <WorktreeMenu
+                    projectPath={workingPath}
+                    status={gitStatus}
+                    ownerProjectPath={project?.path}
+                    multiRepo={multiRepoWorktree}
+                    plainRoot={plainProjectRoot}
+                    repoCandidates={repoCandidates}
+                  />
+                ) : parent?.worktree ? (
+                  <WorktreeTrayTag worktree={parent.worktree} />
+                ) : (
+                  !inScratch && workingPath && <BranchLabel projectPath={workingPath} />
+                )}
+              </span>
+            </div>
+          }
+        />
+      </div>
+      {workflowMode && taskPath && (
+        <div className="w-full max-w-[var(--composer-width,46rem)]">
+          <WorkflowLaunchCard
+            hostId={hostId}
+            projectPath={taskPath}
+            firstAgentId={effectiveWorkflowAgentId}
+            onSelectChange={() => requestAnimationFrame(() => editor.current?.focus())}
+          />
+        </div>
+      )}
+      <div className="kettu-start__notes">
+        {(projectError || folderMissing) && (
+          <p className="kettu-start__error" title={projectError ?? undefined}>
+            {projectError ?? t('newSession.missingLine')}
+          </p>
+        )}
+        {shownError && (
+          <p className="kettu-start__error" role="alert">
+            {shownError}
+          </p>
+        )}
+        {startingTask && gitStatus ? (
+          <TaskWorktreeNote base={currentBase(gitStatus)} />
+        ) : (
+          !workflowMode &&
+          canUseWorktree &&
+          workingPath && (
+            <WorktreeNote
+              projectPath={workingPath}
+              status={gitStatus}
+              multiRepo={multiRepoWorktree}
+              selectedRepoCount={selectedWorktreeRepos.length}
+            />
+          )
+        )}
+        {agentId && role && (
+          <RoleNotices role={role} agentId={agentId} agents={roleAgents} hostId={hostId} />
+        )}
+        {agentId && <StartNotices agentId={agentId} hostId={hostId} />}
+        {stopped && !(noAgent && guide) && <NoAgentLine stopped={stopped} hostId={hostId} />}
+      </div>
+      {children}
+    </>
+  )
+}
+
+const NO_NOTICES: StartNotice[] = []
+
+/** What the chosen role suggests that the tray could not take, and what the session starts with. */
+function RoleNotices({
+  role,
+  agentId,
+  agents,
+  hostId,
+}: {
+  role: KettuRole
+  agentId: AgentId
+  agents: readonly { id: AgentId }[]
+  hostId: string | null
+}) {
+  const { t } = useTranslation('session')
+  const notices = useRoleChoice((s) => s.notices)
+  const { agent } = role.suggests
+  const lines = [
+    ...(agent && !suggestedAgent(agents, agent)
+      ? [
+          t('newSession.role.notice.agent', {
+            role: role.title,
+            wanted: agent,
+            actual: agentName(agentId, hostId),
+          }),
+        ]
+      : []),
+    ...notices.map((notice) =>
+      t(`newSession.role.notice.${notice.kind}`, {
+        role: role.title,
+        wanted: notice.wanted,
+        actual: notice.actual,
+        agent: agentName(agentId, hostId),
+      }),
+    ),
+  ]
+  if (lines.length === 0) return null
+  return (
+    <ul className="flex flex-col gap-0.5 px-2.75">
+      {lines.map((line) => (
+        <li key={line} className="flex min-w-0 items-start gap-1.5 text-xs text-secondary">
+          <Glyph icon={Alert02Icon} size={12} className="mt-0.5 shrink-0 text-warning" />
+          <span className="min-w-0">{line}</span>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+/** Each value the session will not start with as chosen, and why, before the first message. */
+function StartNotices({ agentId, hostId }: { agentId: AgentId; hostId: string | null }) {
+  const { t } = useTranslation('session')
+  const all = useAgentOptionsStore(
+    (s) => preparedFor(s, hostId, agentId)?.summary?.prepared?.notices ?? NO_NOTICES,
+  )
+  // A switch meant to be off that the session lacks loses nothing.
+  const notices = all.filter((n) => !(n.type === 'boolean' && n.actual === null && !n.wanted))
+  if (notices.length === 0) return null
+  const agent = agentName(agentId, hostId)
+  return (
+    <ul className="flex flex-col gap-0.5 px-2.75">
+      {notices.map((notice) => {
+        const text = noticeText(t, agent, notice)
+        return (
+          <li
+            key={notice.optionId}
+            className="flex min-w-0 items-start gap-1.5 text-xs text-secondary"
+          >
+            <Glyph icon={Alert02Icon} size={12} className="mt-0.5 shrink-0 text-warning" />
+            <span className="min-w-0">{text}</span>
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
+function noticeText(
+  t: ReturnType<typeof useTranslation<'session'>>['t'],
+  agent: string,
+  notice: StartNotice,
+): string {
+  const { option, wanted, actual, reason } = notice
+  if (notice.type === 'boolean') {
+    if (actual === null) return t('newSession.startNotice.noSwitch', { agent, option })
+    return t(wanted ? 'newSession.startNotice.switchOff' : 'newSession.startNotice.switchOn', {
+      agent,
+      option,
+    })
+  }
+  if (actual === null) {
+    return t('newSession.startNotice.noOption', { agent, option, wanted: String(wanted) })
+  }
+  const values = { agent, option, wanted: String(wanted), actual: String(actual) }
+  return notice.category === 'model'
+    ? t(`newSession.startNotice.model.${reason}`, values)
+    : t(`newSession.startNotice.option.${reason}`, values)
+}
+
+/**
+ * While no agent can start: why, in one line, as its harness's state says it, and the button for
+ * the cause: a tool's guide, the install window for one harness to install, Settings › Harnesses
+ * for a harness to update or fix, or Settings › Agents when none is on. Another host only says why,
+ * since this computer's Settings do not set up its agents.
+ */
+function NoAgentLine({ stopped, hostId }: { stopped: NoAgentReason; hostId: string | null }) {
+  const { t } = useTranslation(['session', 'agents'])
+  const hostLabel = useHostLabel(hostId)
+  const { reason, agents, harnesses } = stopped
+  const text =
+    hostId !== null
+      ? t('newSession.noAgentOnHost', { host: hostLabel })
+      : reason
+        ? t('newSession.noAgentBecause', { agents, reason: reasonLabel(reason) })
+        : t('newSession.noAgent')
+  const kind = reason?.kind
+  const tool =
+    kind === 'needs-node'
+      ? 'node'
+      : kind === 'needs-npm'
+        ? 'npm'
+        : kind === 'needs-uv'
+          ? 'uv'
+          : null
+  // One harness opens its own page; several, the list.
+  const harness = harnesses.length === 1 ? harnesses[0]! : null
+  return (
+    <div className="flex min-w-0 items-center gap-2 px-2.75">
+      <p
+        className={cn(
+          'truncate text-xs',
+          !reason ? 'text-secondary' : kind === 'too-old' ? 'text-warning' : 'text-destructive',
+        )}
+        title={text}
+      >
+        {text}
+      </p>
+      {hostId === null &&
+        (tool ? (
+          <FixButton
+            action={{ label: t(`agents:problem.fix.${tool}`), href: FIX_URLS[tool], run: null }}
+          />
+        ) : (
+          <Button
+            variant="outline"
+            size="xs"
+            className="shrink-0"
+            onClick={() =>
+              !reason
+                ? openAgentSettings(null)
+                : kind === 'not-installed' && harness
+                  ? void openInstall(harness)
+                  : openHarnessSettings(harness)
+            }
+          >
+            {t(
+              !reason
+                ? 'newSession.addAgent'
+                : kind === 'too-old'
+                  ? 'newSession.updateHarness'
+                  : kind === 'cannot-run'
+                    ? 'newSession.openHarness'
+                    : 'newSession.installHarness',
+            )}
+          </Button>
+        ))}
+    </div>
+  )
+}
+
+/** A sub-session's project, shown and not chosen: it works in its parent's. */
+function ParentProject({ project, scratch }: { project: Project | null; scratch: boolean }) {
+  const { t } = useTranslation('session')
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<span className="ui-as-tray-link" data-static="" />}>
+        {scratch ? (
+          <Glyph icon={NO_PROJECT_ICON} size={14} />
+        ) : (
+          <ProjectMark icon={project?.icon} open />
+        )}
+        <span className="kettu-tray-link__text">
+          {scratch ? t('newSession.noProject') : project?.name}
+        </span>
+        {project?.missing && !scratch && (
+          <span className="kettu-tray-link__danger">{t('newSession.missing')}</span>
+        )}
+      </TooltipTrigger>
+      <TooltipContent>{t('newSession.subSessionProject')}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+/**
+ * The branch the session starts on, shown and not chosen: the session's tray owns it once the
+ * session runs. It gives way first when the tray runs short.
+ */
+function BranchLabel({ projectPath }: { projectPath: string }) {
+  const { t } = useTranslation('session')
+  const head = useGitStore((s) => {
+    const status = s.status[projectPath]
+    return status?.repo ? status.head : null
+  })
+  if (!head) return null
+  const name = head.branch ?? head.oid?.slice(0, 7)
+  if (!name) return null
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={<span className="ui-as-tray-link kettu-tray-link--branch" data-static="" />}
+      >
+        <Glyph icon={head.branch ? GitBranchIcon : GitCommitIcon} size={13} />
+        <span className={cn('kettu-tray-link__text', !head.branch && 'font-mono')}>{name}</span>
+      </TooltipTrigger>
+      <TooltipContent>
+        {name} · {head.branch ? t('newSession.branchHint') : t('newSession.commitHint')}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
+/** What the user chose to list under the input, or nothing. */
+function StartList({ hidden }: { hidden: boolean }) {
+  const list = useSettingsStore((s) => s.settings.general.newSessionList)
+  if (list === 'sessions') return <PickUp hidden={hidden} />
+  if (list === 'artifacts') return <RecentArtifacts hidden={hidden} />
+  return null
+}
+
+/**
+ * The sessions changed last on the hosts the sidebar lists, each with what it is doing and its
+ * project, to open again; with none, nothing shows. Hidden while a message is written, as the draft is the work at hand.
+ */
+function PickUp({ hidden }: { hidden: boolean }) {
+  const { t } = useTranslation('session')
+  const byId = useSessionsStore((s) => s.byId)
+  const others = useOtherHosts()
+  const hostFilter = useViewStore((s) => s.hostFilter)
+  const projects = useProjectsStore((s) => s.projects)
+  const sessions = useMemo(
+    () =>
+      pickupSessions(
+        byId,
+        others.length > 0 ? shownHosts(others, hostFilter) : null,
+        undefined,
+        projects,
+      ),
+    [byId, others, hostFilter, projects],
+  )
+  const now = useNow()
+  if (sessions.length === 0) return null
+  return (
+    <section
+      aria-labelledby="new-session-pickup"
+      inert={hidden}
+      className="kettu-pickup"
+      data-hidden={hidden || undefined}
+    >
+      <h2 id="new-session-pickup" className="kettu-pickup__label">
+        {t('newSession.pickup.title')}
+      </h2>
+      {sessions.map((session) => (
+        <button
+          key={session.id}
+          type="button"
+          onClick={() => openSession(session.id, session.projectPath)}
+          className="kettu-pickup__row"
+        >
+          <AgentMark
+            agent={session.agentId}
+            size={16}
+            className="shrink-0"
+            hostId={hostOfSession(session)}
+          />
+          <span className="kettu-pickup__title">{sessionTitle(session)}</span>
+          <PickupStatus session={session} now={now} />
+          <span className="kettu-pickup__project">
+            {session.scratch
+              ? t('newSession.noProject')
+              : (findProjectForSession(projects, session)?.name ?? basename(session.projectPath))}
+          </span>
+        </button>
+      ))}
+    </section>
+  )
+}
+
+function PickupStatus({ session, now }: { session: SessionSummary; now: number }) {
+  const { t } = useTranslation('session')
+  const state = pickupState(session)
+  switch (state) {
+    case 'waiting':
+      return (
+        <span className="kettu-pickup__status" data-status="waiting">
+          <span aria-hidden className="kettu-pickup__dot" />
+          {t('newSession.pickup.waiting')}
+        </span>
+      )
+    case 'working':
+      return (
+        <span className="kettu-pickup__status">
+          <TurnDots phase="working" className="size-2.75" />
+          {t('newSession.pickup.working')}
+        </span>
+      )
+    case 'failed':
+      return (
+        <span className="kettu-pickup__status" data-status="failed">
+          {t('newSession.pickup.failed')}
+        </span>
+      )
+    case 'signIn':
+      return (
+        <span className="kettu-pickup__status" data-status="waiting">
+          {t('newSession.pickup.signIn')}
+        </span>
+      )
+    case 'finished':
+      return (
+        <span className="kettu-pickup__status">
+          {t('newSession.pickup.finished', { ago: longAgo(session.updatedAt, now) })}
+        </span>
+      )
+  }
+}
